@@ -160,10 +160,12 @@ const Graph: React.FC<GraphProps> = ({
 
   const animateGraph = useCallback(() => {
     const interpolationFactor = 0.1;
-    const currentValues = bandPowerData.map((target, i) => {
-      const prev = prevBandPowerData.current[i];
-      return prev + (target - prev) * interpolationFactor;
-    });
+    const currentValues = bandPowerData.every(Number.isFinite)
+      ? bandPowerData.map((target, i) => {
+          const prev = prevBandPowerData.current[i];
+          return prev + (target - prev) * interpolationFactor;
+        })
+      : prevBandPowerData.current;
 
     drawGraph(currentValues);
     prevBandPowerData.current = currentValues;

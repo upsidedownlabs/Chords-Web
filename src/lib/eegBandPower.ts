@@ -70,7 +70,7 @@ export function calculateRelativeBandPowers(
   const gammaPower = calculateBandPower(fftMagnitudes, EEG_BAND_RANGES.gamma, samplingRate);
 
   const total = deltaPower + thetaPower + alphaPower + betaPower + gammaPower;
-  if (total <= 0) {
+  if (!Number.isFinite(total) || total <= 0) {
     return { ...ZERO_BAND_POWERS };
   }
 
