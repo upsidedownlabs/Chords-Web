@@ -2,31 +2,23 @@
 import React, {
   useEffect,
   useRef,
-  useState,
   useCallback,
   useMemo,
 } from "react";
 import { useTheme } from "next-themes";
+import type { RelativeBandPowers } from "@/lib/eegBandPower";
 
 interface GraphProps {
-  fftData: number[][];
-  samplingRate: number;
+  bandPowers: RelativeBandPowers;
   className?: string;
-  onBetaUpdate?: (betaValue: number) => void; // New prop
-
 }
 
 const Graph: React.FC<GraphProps> = ({
-  fftData,
-  samplingRate,
+  bandPowers,
   className = "",
-  onBetaUpdate,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
-  const [bandPowerData, setBandPowerData] = useState<number[]>(
-    Array(5).fill(-100)
-  );
   const prevBandPowerData = useRef<number[]>(Array(5).fill(0));
   const animationRef = useRef<number>(0);
   // Use resolvedTheme, not theme: see the comment in Canvas.tsx.
@@ -39,7 +31,7 @@ const Graph: React.FC<GraphProps> = ({
       "#EAB308", // Tailwind yellow-500
       "#22C55E", // Tailwind green-500
       "#3B82F6", // Tailwind blue-500
-      "#8B5CF6"  // Tailwind purple-500
+      "#8B5CF6", // Tailwind purple-500
     ],
     []
   );
@@ -49,71 +41,16 @@ const Graph: React.FC<GraphProps> = ({
     []
   );
 
-  const DELTA_RANGE = [0.5, 4],
-    THETA_RANGE = [4, 8],
-    ALPHA_RANGE = [8, 13],
-    BETA_RANGE = [13, 30],
-    GAMMA_RANGE = [30, 45];
-
-  const calculateBandPower = useCallback(
-    (fftMagnitudes: number[], freqRange: number[]) => {
-      const [startFreq, endFreq] = freqRange;
-      // computeMagnitudes() returns fftSize / 2 values
-      const fftSize = fftMagnitudes.length * 2;
-      const freqResolution = samplingRate / fftSize;
-
-      // Treat ranges as [startFreq, endFreq)
-      const startIndex = Math.max(1, Math.ceil(startFreq / freqResolution));
-
-      const endIndex = Math.min(
-        Math.ceil(endFreq / freqResolution) - 1,
-        fftMagnitudes.length - 1,
-      );
-      let power = 0;
-      for (let i = startIndex; i <= endIndex; i++) {
-        power += fftMagnitudes[i] * fftMagnitudes[i];
-      }
-      return power;
-    },
-    [samplingRate],
+  const bandPowerData = useMemo(
+    () => [
+      bandPowers.delta,
+      bandPowers.theta,
+      bandPowers.alpha,
+      bandPowers.beta,
+      bandPowers.gamma,
+    ],
+    [bandPowers]
   );
-
-  useEffect(() => {
-    if (fftData.length > 0 && fftData[0].length > 0) {
-      const channelData = fftData[0];
-
-      const deltaPower = calculateBandPower(channelData, DELTA_RANGE);
-      const thetaPower = calculateBandPower(channelData, THETA_RANGE);
-      const alphaPower = calculateBandPower(channelData, ALPHA_RANGE);
-      const betaPower = calculateBandPower(channelData, BETA_RANGE);
-      const gammaPower = calculateBandPower(channelData, GAMMA_RANGE);
-      const total = deltaPower + thetaPower + alphaPower + betaPower + gammaPower;
-
-      const newBandPowerData = [
-        (deltaPower / total) * 100,
-        (thetaPower / total) * 100,
-        (alphaPower / total) * 100,
-        (betaPower / total) * 100,
-        (gammaPower / total) * 100,
-      ];
-
-      if (
-        newBandPowerData.some((value) => !isNaN(value) && value > -Infinity)
-      ) {
-        setBandPowerData((prev) => {
-          if (JSON.stringify(prev) !== JSON.stringify(newBandPowerData)) {
-            return newBandPowerData;
-          }
-          return prev;
-        });
-
-        if (onBetaUpdate) {
-          onBetaUpdate(newBandPowerData[3]);
-        }
-      }
-    }
-  }, [fftData, calculateBandPower, onBetaUpdate && onBetaUpdate.toString()]); // Memoized dependencies
-
 
   const drawGraph = useCallback(
     (currentBandPowerData: number[]) => {
@@ -221,9 +158,6 @@ const Graph: React.FC<GraphProps> = ({
     [theme, bandColors, bandNames]
   );
 
-
-
-  // Rest of the component remains the same (animateGraph, useEffect hooks)
   const animateGraph = useCallback(() => {
     const interpolationFactor = 0.1;
     const currentValues = bandPowerData.map((target, i) => {
@@ -264,7 +198,7 @@ const Graph: React.FC<GraphProps> = ({
   return (
     <div
       ref={containerRef}
-      className={`w-full h-full min-h-0 min-w-0 py-2`}
+      className={`w-full h-full min-h-0 min-w-0 py-2 ${className}`.trim()}
     >
       <canvas
         ref={canvasRef}
