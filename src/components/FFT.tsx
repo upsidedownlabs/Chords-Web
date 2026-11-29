@@ -14,6 +14,10 @@ import { useTheme } from "next-themes";
 import BandPowerGraph from "./BandPowerGraph";
 import { WebglPlot, ColorRGBA, WebglLine } from "webgl-plot";
 import BrightCandleView from "./CandleLit";
+import {
+    calculateRelativeBandPowers,
+    ZERO_BAND_POWERS,
+} from "@/lib/eegBandPower";
 
 interface CanvasProps {
     pauseRef: React.RefObject<boolean>;
@@ -56,8 +60,6 @@ const FFT = forwardRef(
         // Use resolvedTheme, not theme: see the comment in Canvas.tsx.
         const { resolvedTheme: theme } = useTheme();
         const maxFreq = 60;
-        const [betaPower, setBetaPower] = useState<number>(0);
-        const betaPowerRef = useRef<number>(0);
         const channelColors = useMemo(
             () => ["red", "green", "blue", "purple", "orange", "yellow"],
             []
@@ -132,52 +134,21 @@ const FFT = forwardRef(
             }
         }
 
-        useEffect(() => {
+        const bandPowers = useMemo(() => {
             if (fftData.length > 0 && fftData[0].length > 0) {
-                const channelData = fftData[0];
-                const beta = calculateBandPower(channelData, [13, 30]);
-                const total = calculateBandPower(channelData, [0.5, 45]);
-                const normalizedBeta = (beta / total) * 100;
-                setBetaPower(normalizedBeta);
-                betaPowerRef.current = normalizedBeta;
+                return calculateRelativeBandPowers(fftData[0], currentSamplingRate);
             }
-        }, [fftData]);
-
-        const calculateBandPower = useCallback(
-            (magnitudes: number[], range: [number, number]) => {
-                const [startFreq, endFreq] = range;
-                const freqStep = currentSamplingRate / fftSize;
-                const startIndex = Math.max(1, Math.ceil(startFreq / freqStep));
-                const endIndex = Math.min(
-                    Math.ceil(endFreq / freqStep) - 1,
-                    magnitudes.length - 1
-                );
-                let power = 0;
-                for (let i = startIndex; i <= endIndex; i++) {
-                    power += magnitudes[i] * magnitudes[i];
-                }
-                return power;
-            },
-            [currentSamplingRate, fftSize]
-        );
+            return ZERO_BAND_POWERS;
+        }, [fftData, currentSamplingRate]);
 
         const renderBandPowerView = () => {
             switch (activeBandPowerView) {
                 case 'bandpower':
-                    return (
-                        <BandPowerGraph
-                            fftData={fftData}
-                            onBetaUpdate={(beta) => {
-                                betaPowerRef.current = beta;
-                                setBetaPower(beta);
-                            }}
-                            samplingRate={currentSamplingRate}
-                        />
-                    );
+                    return <BandPowerGraph bandPowers={bandPowers} />;
                 case 'brightcandle':
                     return (
                         <BrightCandleView
-                            betaPower={betaPower}
+                            betaPower={bandPowers.beta}
                             fftData={fftData}
                             isFullPage={false} // Pass false to avoid full page view
                         />
@@ -190,22 +161,13 @@ const FFT = forwardRef(
                             </button>
                             <div className="w-full max-w-4xl h-full flex justify-center">
                                 <div className="w-full max-w-md lg:max-w-lg xl:max-w-xl"> {/* Constrain max width */}
-                                    <BrightCandleView betaPower={betaPower} fftData={fftData} isFullPage={true} />
+                                    <BrightCandleView betaPower={bandPowers.beta} fftData={fftData} isFullPage={true} />
                                 </div>
                             </div>
                         </div>
                     );
                 default:
-                    return (
-                        <BandPowerGraph
-                            fftData={fftData}
-                            onBetaUpdate={(beta) => {
-                                betaPowerRef.current = beta;
-                                setBetaPower(beta);
-                            }}
-                            samplingRate={currentSamplingRate}
-                        />
-                    );
+                    return <BandPowerGraph bandPowers={bandPowers} />;
             }
         };
         const rawBufferSize = (currentSamplingRate / sampleupdateref.current) * 2;
@@ -724,6 +686,3 @@ const FFT = forwardRef(
 
 FFT.displayName = "FFT";
 export default FFT;
-
-
-
