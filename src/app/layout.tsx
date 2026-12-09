@@ -9,9 +9,11 @@ import {
 } from "next/font/google";
 import { cn } from "../lib/utils";
 import { Toaster } from "../components/ui/sonner";
+import { GoogleAnalytics } from "@next/third-parties/google";
 import "./globals.css";
 const isGithubActor = process.env.NEXT_PUBLIC_GITHUB_ACTOR === "upsidedownlabs" || process.env.NEXT_PUBLIC_GITHUB_ACTOR === undefined;
 const basePath = isGithubActor ? "" : "/Chords-Web";
+const gaId = process.env.NEXT_PUBLIC_GA_ID;
 
 
 const inter = Inter({ subsets: ["latin"] });
@@ -66,6 +68,7 @@ export default function RootLayout({
           <Toaster richColors />
         </ThemeProvider>
       </body>
+      {gaId && <GoogleAnalytics gaId={gaId} />}
     </html>
   );
 }
