@@ -47,15 +47,6 @@ node_modules
 /public/fallback-*.js
 /public/swe-worker-*.js
 
-# editor / OS
-.vscode/
-.idea/
-*.swp
-Thumbs.db
-
 # logs
 *.log
 pnpm-debug.log*
-
-# Claude Code local settings
-.claude/settings.local.json
