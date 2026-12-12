@@ -77,16 +77,20 @@ export class AccelClock {
             return null;
         }
         // Integer phase avoids the extra tick from accumulating 0.1 ten times.
-        if (this.remaining <= 0) {
+        // Several IMU rows can be due at one signal tick. Display the latest
+        // without drawing through a gap; recording retains the full batch.
+        let crossedGap = false;
+        while (this.remaining <= 0) {
             if (!this.queue.length) {
                 this.remaining = 0;
                 return null;
             }
             this.current = this.queue.shift()!;
+            if (this.current === null) crossedGap = true;
             this.remaining += signalRate;
         }
         this.remaining -= this.rate;
-        return this.current;
+        return crossedGap ? null : this.current;
     }
 }
 

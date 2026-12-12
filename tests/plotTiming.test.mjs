@@ -13,6 +13,19 @@ test("IMU keeps signed big-endian rows, offsets and counters, flags truncated ta
 const burst = n => Array.from({ length: n }, (_, i) => [i, i + 1, -16384, 0]);
 const ticks = (clock, n, rate = 1000) => Array.from({ length: n }, () => clock.tick(rate)?.[0] ?? null);
 
+test('400 Hz motion stays current on a 250 Hz plot after rate detection', () => {
+    const clock = new AccelClock();
+    for (let i = 0; i < 250; i++) {
+        const rows = Array.from({ length: 8 }, (_, j) => [j, i * 8 + j, 0, 0]);
+        const dropped = clock.receive(rows, i * 20);
+        const points = ticks(clock, 5, 250);
+        if (i > 55) {
+            assert.equal(dropped, 0);
+            assert.ok(Math.abs(points[4] * 32768 - (i * 8 + 6)) <= 2);
+        }
+    }
+});
+
 test("FIFO bursts start immediately, hold for exactly one period and expire", () => {
     const clock = new AccelClock();
     assert.deepEqual(ticks(clock, 2), [null, null]);
