@@ -225,12 +225,10 @@ const Connection: React.FC<ConnectionProps> = ({
 
     // Buffer Management
     const buffer: number[] = []; // Buffer to store incoming data
-    const NUM_BUFFERS = 4;
     const MAX_BUFFER_SIZE = 500;
-    const recordingBuffers = Array(NUM_BUFFERS)
-        .fill(null)
-        .map(() => [] as number[][]);
-    const fillingindex = useRef<number>(0); // Initialize useRef with 0
+    // Transport callbacks can outlive the render that started the recording.
+    const recordingRowsRef = useRef<number[][]>([]);
+    const lastRecordingTimeRef = useRef(0);
 
     // Loading State
     const [isLoading, setIsLoading] = useState(false); // Track loading state for asynchronous operations
@@ -309,7 +307,7 @@ const Connection: React.FC<ConnectionProps> = ({
 
         console.log("Device config updated:", newConfig);
     };
-    let activeBufferIndex = 0;
+
     const togglePause = () => {
         const newPauseState = !isDisplay;
         setIsDisplay(newPauseState);
@@ -550,27 +548,26 @@ const Connection: React.FC<ConnectionProps> = ({
         setSelectedChannelsInWorker(channels);
     }, [FFTDeviceConnected, ECGDeviceConnected, selectedChannel, selectedChannels]);
 
-    const processBuffer = async (bufferIndex: number, canvasCount: number, selectChannel: number[]) => {
-        if (!workerRef.current) {
-            initializeWorker();
-        }
-
-        // If the buffer is empty, return early
-        if (recordingBuffers[bufferIndex].length === 0) return;
-
-        const data = recordingBuffers[bufferIndex];
+    const flushRecordingRows = () => {
+        const data = recordingRowsRef.current;
         const filename = currentFileNameRef.current;
-
-        if (filename) {
-            // The worker's `write` appends to an existing recording itself (it
-            // has no 'checkExistence' action: sending one only produced an
-            // "Invalid action" reply that other handlers mistook for their error).
-            writeToIndexedDB(data, filename, canvasCount, selectChannel);
-        }
+        if (!data.length || !filename) return;
+        if (!workerRef.current) initializeWorker();
+        workerRef.current?.postMessage({ action: 'write', data, filename });
+        recordingRowsRef.current = [];
     };
 
-    const writeToIndexedDB = (data: number[][], filename: string, canvasCount: number, selectChannel: number[]) => {
-        workerRef.current?.postMessage({ action: 'write', data, filename, canvasCount, selectChannel });
+    const recordRow = (row: number[]) => {
+        recordingRowsRef.current.push(row);
+        if (recordingRowsRef.current.length >= MAX_BUFFER_SIZE) flushRecordingRows();
+        // Stop synchronously, not inside a deferred React state updater.
+        const elapsed = Date.now() - recordingStartTimeRef.current;
+        if (elapsed >= (endTimeRef.current ?? MAX_RECORDING_MS)) {
+            if (endTimeRef.current === null) toast.warning("Recording stopped: the maximum recording time is 24 hours.");
+            stopRecording();
+        } else {
+            setRecordingElapsedTime(elapsed);
+        }
     };
 
     const flushAccelBuffer = () => {
@@ -1121,6 +1118,7 @@ const Connection: React.FC<ConnectionProps> = ({
     };
 
     const disconnectDevice = async (): Promise<void> => {
+        stopRecording();
         try {
             if (portRef.current) {
                 if (writerRef.current) {
@@ -1173,7 +1171,6 @@ const Connection: React.FC<ConnectionProps> = ({
         } finally {
             setIsDeviceConnected(false);
             isDeviceConnectedRef.current = false;
-            isRecordingRef.current = false;
             // Reset pause/rewind state too — this runs whether the user
             // clicked Disconnect or the device dropped out physically, and
             // either way stale pause state shouldn't carry into the next
@@ -1271,17 +1268,7 @@ const Connection: React.FC<ConnectionProps> = ({
                 .map((value) => (value !== undefined ? value : null))
                 .filter((value): value is number => value !== null);
 
-            recordingBuffers[activeBufferIndex][fillingindex.current] = channeldatavalues;
-
-            if (fillingindex.current >= MAX_BUFFER_SIZE - 1) {
-                processBuffer(activeBufferIndex, config.maxChannels, selectedChannels);
-                activeBufferIndex = (activeBufferIndex + 1) % NUM_BUFFERS;
-            }
-
-            fillingindex.current = (fillingindex.current + 1) % MAX_BUFFER_SIZE;
-
-            const elapsedTime = Date.now() - recordingStartTimeRef.current;
-            setRecordingElapsedTime(() => checkRecordingLimit(elapsedTime));
+            recordRow(channeldatavalues);
         }
 
         channelData = [];
@@ -1533,6 +1520,7 @@ const Connection: React.FC<ConnectionProps> = ({
 
     // Update the disconnect function to handle battery characteristic
     async function disconnect(): Promise<void> {
+        stopRecording();
         try {
             console.log("helo");
             setIsDeviceConnected(false); // Update connection state
@@ -1544,13 +1532,6 @@ const Connection: React.FC<ConnectionProps> = ({
             setECGDeviceConnected(false);
             Connection(false);
 
-            // Reset recording and pause/rewind state — this runs whether the
-            // user clicked Disconnect or the device dropped out physically
-            // (detected via the no-samples-received watchdog), and either
-            // way stale state shouldn't carry into the next connection.
-            isRecordingRef.current = false;
-            flushAccelBuffer(); // keep the accelerometer rows not yet written
-            accelFileNameRef.current = "";
             setIsDisplay(true);
             onPauseChange(true);
             setIsPauseState(false);
@@ -1617,6 +1598,7 @@ const Connection: React.FC<ConnectionProps> = ({
     // Add cleanup on unmount
     useEffect(() => {
         return () => {
+            stopRecording();
             if (disconnectIntervalRef.current) {
                 clearInterval(disconnectIntervalRef.current);
                 disconnectIntervalRef.current = null;
@@ -1819,17 +1801,7 @@ const Connection: React.FC<ConnectionProps> = ({
                                     .slice(0, NUM_CHANNELS + 1)
                                     .map((value) => (value !== undefined ? value : null))
                                     .filter((value): value is number => value !== null); // Filter out null values
-                                // Check if recording is enabled
-                                recordingBuffers[activeBufferIndex][fillingindex.current] = channeldatavalues;
-
-                                if (fillingindex.current >= MAX_BUFFER_SIZE - 1) {
-                                    processBuffer(activeBufferIndex, canvasElementCountRef.current, selectedChannels);
-                                    activeBufferIndex = (activeBufferIndex + 1) % NUM_BUFFERS;
-                                }
-                                fillingindex.current = (fillingindex.current + 1) % MAX_BUFFER_SIZE;
-                                const elapsedTime = Date.now() - recordingStartTimeRef.current;
-                                setRecordingElapsedTime(() => checkRecordingLimit(elapsedTime));
-
+                                recordRow(channeldatavalues);
                             }
 
                             if (prevSampleCounterRef.current !== null) {
@@ -1868,14 +1840,16 @@ const Connection: React.FC<ConnectionProps> = ({
         } else {
             // Start a new recording session
             isRecordingRef.current = true;
-            const now = new Date();
+            recordingRowsRef.current = [];
             recordingStartTimeRef.current = Date.now();
-            recordingStoppedRef.current = false;
-            setRecordingElapsedTime(Date.now());
+            // Even two starts in the same clock tick must not append to one file.
+            lastRecordingTimeRef.current = Math.max(recordingStartTimeRef.current, lastRecordingTimeRef.current + 1);
+            const now = new Date(lastRecordingTimeRef.current);
+            setRecordingElapsedTime(0);
             setIsRecordButtonDisabled(true);
 
             const base = `ChordsWeb-${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-` +
-                `${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
+                `${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}-${String(now.getMilliseconds()).padStart(3, '0')}`;
 
             currentFileNameRef.current = `${base}.csv`;
             // The band's accelerometer goes to its own file.
@@ -1884,24 +1858,8 @@ const Connection: React.FC<ConnectionProps> = ({
         }
     };
 
-    // Stops the recording at the chosen end time, or at 24 h at the latest.
-    const recordingStoppedRef = useRef(false);
-    const checkRecordingLimit = (elapsedTime: number): number => {
-        const limit = endTimeRef.current ?? MAX_RECORDING_MS;
-        if (elapsedTime < limit) return elapsedTime;
-        if (!recordingStoppedRef.current) {
-            recordingStoppedRef.current = true;
-            if (endTimeRef.current === null) toast.warning("Recording stopped: the maximum recording time is 24 hours.");
-            stopRecording();
-        }
-        return limit;
-    };
-
     const stopRecording = async () => {
-        if (!recordingStartTimeRef) {
-            toast.error("Recording start time was not captured.");
-            return;
-        }
+        if (!isRecordingRef.current) return;
         isRecordingRef.current = false;
         setRecordingElapsedTime(0);
         setIsRecordButtonDisabled(false);
@@ -1910,9 +1868,11 @@ const Connection: React.FC<ConnectionProps> = ({
         recordingStartTimeRef.current = 0;
         existingRecordRef.current = undefined;
 
+        flushRecordingRows();
         flushAccelBuffer();
         const files = [currentFileNameRef.current, accelFileNameRef.current].filter(Boolean);
         const base = currentFileNameRef.current.replace(/\.csv$/i, "");
+        currentFileNameRef.current = "";
         accelFileNameRef.current = "";
 
         // Name typed during the recording: it replaces the "ChordsWeb" prefix,
