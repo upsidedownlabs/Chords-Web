@@ -3,6 +3,7 @@ import React, { useState, useRef, useCallback, useEffect } from "react";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { EXGFilter, Notch, HighPassFilter } from './filters';
+import { createRateDetector } from './bleRate';
 import { MAX_REPFORGE_CHANNELS } from './RepForge';
 import { useTheme } from "next-themes";
 import { useRouter } from "next/navigation"; // Import useRouter
@@ -1079,10 +1080,7 @@ const Connection: React.FC<ConnectionProps> = ({
     // The characteristic and the listener added to it (kept so the same
     // function can be removed on disconnect, from a later render).
     const imuCharRef = useRef<{ char: any; handler: (event: Event) => void } | null>(null);
-    // Rates the filters have coefficients for. The band streams at 500 or
-    // 1000 sps; the rate is measured after connecting and snapped to one of these.
-    const BLE_RATES = [250, 500, 1000];
-    const measuredRateRef = useRef<number>(0);
+
 
     let prevSampleCounter: number | null = null;
     const samplesReceivedRef = useRef(0);
@@ -1342,7 +1340,7 @@ const Connection: React.FC<ConnectionProps> = ({
             setSelectedChannel(1);
             setCurrentSamplingRate(500);
             samplingrateref.current = 500;
-            measuredRateRef.current = 0;
+            samplesReceivedRef.current = 0;
             Accel?.(hasAccel);
             setIsBand(hasAccel);
 
@@ -1351,32 +1349,20 @@ const Connection: React.FC<ConnectionProps> = ({
                 clearInterval(disconnectIntervalRef.current);
                 disconnectIntervalRef.current = null;
             }
-            // Create new interval for monitoring samples
+            const measureRate = createRateDetector(performance.now());
             disconnectIntervalRef.current = setInterval(() => {
-                if (samplesReceivedRef.current === 0) {
-                    console.log("No samples received in 1 second, disconnecting...");
-                    disconnect();
-                    // Clear the interval before calling disconnect
-                    if (disconnectIntervalRef.current) {
-                        clearInterval(disconnectIntervalRef.current);
-                        disconnectIntervalRef.current = null;
-                    }
-                } else {
-                    // Measure the stream rate (the band runs at 500 or 1000 sps).
-                    // Switch only when two windows in a row agree, so one
-                    // short or bursty window never changes the filters.
-                    const perSec = samplesReceivedRef.current;
-                    const rate = BLE_RATES.reduce((best, r) =>
-                        Math.abs(Math.log(r / perSec)) < Math.abs(Math.log(best / perSec)) ? r : best);
-                    if (rate === measuredRateRef.current && rate !== samplingrateref.current) {
-                        samplingrateref.current = rate;
-                        setupBleFilters(deviceConfigRef.current.maxChannels, rate);
-                        setCurrentSamplingRate(rate);
-                        console.log(`BLE stream runs at ${rate} sps: filters set to ${rate} Hz`);
-                    }
-                    measuredRateRef.current = rate;
-                }
+                const samples = samplesReceivedRef.current;
                 samplesReceivedRef.current = 0;
+                if (samples === 0) {
+                    void disconnect();
+                    return;
+                }
+                const rate = measureRate(samples, performance.now());
+                if (rate !== null && rate !== samplingrateref.current) {
+                    samplingrateref.current = rate;
+                    setupBleFilters(channelCount, rate);
+                    setCurrentSamplingRate(rate);
+                }
             }, 1000);
 
             console.log("Connected with", channelCount, "channels");
