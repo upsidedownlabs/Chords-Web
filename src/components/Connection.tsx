@@ -607,10 +607,10 @@ const Connection: React.FC<ConnectionProps> = ({
                 workerRef.current.postMessage({ action: 'saveAsZip', canvasCount, selectedChannels });
 
                 workerRef.current.onmessage = async (event) => {
-                    const { zipBlob, error } = event.data;
+                    const { action, blob, error } = event.data;
 
-                    if (zipBlob) {
-                        saveAs(zipBlob, 'ChordsWeb.zip');
+                    if (action === 'saveAsZip' && blob) {
+                        saveAs(blob, 'ChordsWeb.zip');
                         toast.success("Data successfully downloaded as ZIP.");
                     } else if (error) {
                         console.warn(error);

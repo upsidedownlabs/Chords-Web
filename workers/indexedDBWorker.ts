@@ -440,6 +440,12 @@ const convertToCSV = (data: any[], canvasCount: number, selectedChannels: number
     return csvContent;
 };
 
+// Folder a recording file goes in: its name without ".csv" and without the
+// "-Accel" suffix of the accelerometer file (a "-N" after it, added on a
+// rename collision, stays so the pair still matches).
+const recordingFolderName = (filename: string) =>
+    filename.replace(/\.csv$/i, "").replace(/-Accel(?=(-\d+)?$)/, "");
+
 // Function to save all data as a ZIP file
 const saveAllDataAsZip = async (canvasCount: number, selectedChannels: number[]): Promise<Blob> => {
     try {
@@ -468,7 +474,8 @@ const saveAllDataAsZip = async (canvasCount: number, selectedChannels: number[])
             try {
                 const content = await readFileData(db, metadata.filename);
                 const csvData = convertToCSV(content, canvasCount, selectedChannels, metadata.columns);
-                zip.file(metadata.filename, csvData);
+                // One folder per recording: "X.csv" and its "X-Accel.csv" share folder "X".
+                zip.folder(recordingFolderName(metadata.filename))!.file(metadata.filename, csvData);
             } catch (error) {
                 console.warn(`Error processing record ${metadata.filename}:`, error);
             }
