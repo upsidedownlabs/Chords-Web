@@ -15,7 +15,7 @@ self.onmessage = (event) => {
 };
 
 const handleMessage = async (event: MessageEvent) => {
-    const { action, data, filename, selectedChannels: channels, canvasElementCount, columns, newFilename } = event.data;
+    const { action, data, filename, selectedChannels: channels, canvasElementCount, columns, base, newBase, files } = event.data;
 
     // Open IndexedDB
     const db = await openIndexedDB();
@@ -106,16 +106,16 @@ const handleMessage = async (event: MessageEvent) => {
             });
             break;
 
-        case 'renameFile':
+        case 'renameRecording':
             try {
-                const renamed = await renameFile(db, filename, newFilename);
-                handlePostMessage({ success: true, action: 'renameFile', filename, newFilename: renamed });
+                const renamed = await renameRecording(db, base, newBase, files);
+                handlePostMessage({ success: true, action: 'renameRecording', base, renamed });
             } catch (error) {
                 handlePostMessage({
                     success: false,
-                    action: 'renameFile',
-                    filename,
-                    error: error instanceof Error ? error.message : 'Failed to rename file',
+                    action: 'renameRecording',
+                    base,
+                    error: error instanceof Error ? error.message : 'Failed to rename recording',
                 });
             }
             break;
@@ -441,8 +441,9 @@ const convertToCSV = (data: any[], canvasCount: number, selectedChannels: number
 };
 
 // Folder a recording file goes in: its name without ".csv" and without the
-// "-Accel" suffix of the accelerometer file (a "-N" after it, added on a
-// rename collision, stays so the pair still matches).
+// "-Accel" suffix of the accelerometer file. A renamed pair shares one "-N"
+// collision suffix ("X-1.csv", "X-1-Accel.csv"); older names had it after
+// "-Accel" ("X-Accel-1.csv"), which still maps to "X-1".
 const recordingFolderName = (filename: string) =>
     filename.replace(/\.csv$/i, "").replace(/-Accel(?=(-\d+)?$)/, "");
 
@@ -537,12 +538,19 @@ const saveDataByFilename = async (
     }
 };
 
-// Rename a recording: copy its metadata and chunks under the new name, then
-// delete the old ones. If the name is taken, "-1", "-2", ... is added before
-// ".csv". Returns the name the file now has.
-const renameFile = async (db: IDBDatabase, filename: string, newFilename: string): Promise<string> => {
-    if (!filename || !newFilename) throw new Error('Both the old and the new file name are required.');
-    if (filename === newFilename) return filename;
+// Rename the files of one recording ("<base>.csv", "<base>-Accel.csv", ...)
+// to start with newBase instead of base. If any of the new names is taken,
+// "-1", "-2", ... is added to newBase for all of them, so the files stay a
+// pair (same ZIP folder). Files that were never written are skipped.
+// Returns the names the files now have, in the order given.
+const renameRecording = async (
+    db: IDBDatabase,
+    base: string,
+    newBase: string,
+    files: string[]
+): Promise<string[]> => {
+    if (!base || !newBase || !Array.isArray(files)) throw new Error('The old and the new recording name are required.');
+    if (base === newBase) return files;
 
     const getMetadata = (name: string) =>
         performIndexDBTransaction(db, "FileMetadata", "readonly", (store) =>
@@ -553,14 +561,37 @@ const renameFile = async (db: IDBDatabase, filename: string, newFilename: string
             })
         );
 
-    const metadata = await getMetadata(filename);
-    if (!metadata) throw new Error(`No recording named '${filename}'.`);
+    const existing: { filename: string; suffix: string; metadata: FileMetadata }[] = [];
+    for (const filename of files) {
+        if (!filename.startsWith(base)) throw new Error(`'${filename}' is not part of recording '${base}'.`);
+        const metadata = await getMetadata(filename);
+        if (metadata) existing.push({ filename, suffix: filename.slice(base.length), metadata });
+    }
+    if (existing.length === 0) throw new Error(`No recording named '${base}'.`);
 
-    const stem = newFilename.replace(/\.csv$/i, "");
-    let target = `${stem}.csv`;
-    for (let n = 1; await getMetadata(target); n++) target = `${stem}-${n}.csv`;
+    // One stem for the whole recording, free for every file.
+    let stem = newBase;
+    for (let n = 1; ; n++) {
+        let taken = false;
+        for (const { suffix } of existing) {
+            if (await getMetadata(`${stem}${suffix}`)) { taken = true; break; }
+        }
+        if (!taken) break;
+        stem = `${newBase}-${n}`;
+    }
 
-    await new Promise<void>((resolve, reject) => {
+    const renamed = new Map<string, string>();
+    for (const { filename, suffix, metadata } of existing) {
+        const target = `${stem}${suffix}`;
+        await moveFile(db, filename, target, metadata);
+        renamed.set(filename, target);
+    }
+    return files.map((f) => renamed.get(f) ?? f);
+};
+
+// Copy a file's metadata and chunks under a new name, then delete the old ones.
+const moveFile = (db: IDBDatabase, filename: string, target: string, metadata: FileMetadata) =>
+    new Promise<void>((resolve, reject) => {
         const tx = db.transaction(["FileMetadata", "DataChunks"], "readwrite");
         const chunks = tx.objectStore("DataChunks");
         const request = chunks.index("byFilename").openCursor(IDBKeyRange.only(filename));
@@ -580,8 +611,6 @@ const renameFile = async (db: IDBDatabase, filename: string, newFilename: string
         tx.onerror = () => reject(tx.error);
         tx.onabort = () => reject(tx.error);
     });
-    return target;
-};
 
 // Function to get file count from IndexedDB
 const getFileCountFromIndexedDB = async (db: IDBDatabase): Promise<string[]> => {

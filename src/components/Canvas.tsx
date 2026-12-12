@@ -90,7 +90,9 @@ const Canvas = forwardRef(
         // Accelerometer samples ([x, y, z], scaled) of each of the 6 snapshot
         // windows, filled alongside the channel windows (array3DRef) so
         // stepping back while paused shows the matching accelerometer data.
-        const accelSnapshotsRef = useRef<number[][][]>(Array.from({ length: 6 }, () => []));
+        // null = no accelerometer value yet at that channel sample (keeps the
+        // window aligned with the channels; drawn as a gap).
+        const accelSnapshotsRef = useRef<(number[] | null)[][]>(Array.from({ length: 6 }, () => []));
         const accelFrozenRef = useRef<FrozenLines | null>(null); // accel panel at the moment of pausing
         const accelWindowStartRef = useRef<number>(0);
 
@@ -132,7 +134,9 @@ const Canvas = forwardRef(
             dataIndicesRef.current = [];
         }, [selectedChannels, timeBase, currentSamplingRate, snapShotRef]);
 
-        const processIncomingData = (incomingData: number[], accelValues: number[] | null = null) => {
+        // accelValues: undefined = no accelerometer panel; null = panel shown
+        // but no value received yet (stored as a placeholder).
+        const processIncomingData = (incomingData: number[], accelValues?: number[] | null) => {
             // Ensure we have valid references
             if (!selectedChannelsRef.current || !array3DRef.current) return;
 
@@ -162,7 +166,7 @@ const Canvas = forwardRef(
             });
 
             // The accelerometer value at this channel sample, for the same window.
-            if (accelValues) {
+            if (accelValues !== undefined) {
                 const slot = accelSnapshotsRef.current[activeBufferIndexRef.current];
                 if (slot) {
                     if (slot.length >= dataPointCountRef.current) slot.length = 0;
@@ -194,7 +198,7 @@ const Canvas = forwardRef(
             // Reset when timeBase changes
             currentSweepPos.current = new Array(numChannels).fill(0);
             sweepPositions.current = new Array(numChannels).fill(0);
-        }, [timeBase, theme, selectedChannels]); // plots are rebuilt: restart the sweep from the left
+        }, [timeBase, theme, selectedChannels, currentSamplingRate]); // plots are rebuilt: restart the sweep from the left
 
         useImperativeHandle(
             ref,
@@ -208,10 +212,10 @@ const Canvas = forwardRef(
                     }
 
                     if (pauseRef.current) {
-                        const accel = accelEnabled ? nextAccelValue() : null;
+                        const accel = accelEnabled ? nextAccelValue() : undefined;
                         processIncomingData(data, accel);
                         updatePlots(data, Zoom);
-                        if (accelEnabled) plotAccel(accel);
+                        if (accel !== undefined) plotAccel(accel);
                     }
                     if (previousCounterRef.current !== null) {
                         // If there was a previous counter value
@@ -347,16 +351,22 @@ const Canvas = forwardRef(
             accelFrozenRef.current = null;
             accelQueueRef.current = [];
             accelPaceRef.current = 0;
-            accelSnapshotsRef.current = Array.from({ length: 6 }, () => []);
         };
 
+        useEffect(() => {
+            createAccelCanvas();
+        }, [accelEnabled, theme, timeBase, currentSamplingRate]);
+
+        // Accelerometer history is dropped only when the panel is turned on or
+        // off (window changes are handled with the channel history above), not
+        // when the display is rebuilt (theme, resize).
         useEffect(() => {
             if (!accelEnabled) {
                 accelCountRef.current = 0;
                 accelWindowStartRef.current = 0;
             }
-            createAccelCanvas();
-        }, [accelEnabled, theme, timeBase, currentSamplingRate]);
+            accelSnapshotsRef.current = Array.from({ length: 6 }, () => []);
+        }, [accelEnabled]);
 
         const createCanvasElements = () => {
             const container = canvasContainerRef.current;
@@ -548,7 +558,7 @@ const Canvas = forwardRef(
 
         useEffect(() => {
             createCanvasElements();
-        }, [numChannels, theme, timeBase, selectedChannels]);
+        }, [numChannels, theme, timeBase, selectedChannels, currentSamplingRate]);
 
 
         const animate = useCallback(() => {
@@ -633,7 +643,7 @@ const Canvas = forwardRef(
             if (accelWindow) {
                 accelLinesRef.current.forEach((line, axis) => {
                     for (let p = 0; p < line.numPoints; p++) {
-                        line.setY(p, p < accelWindow.length ? accelWindow[p][axis] : NaN);
+                        line.setY(p, accelWindow[p]?.[axis] ?? NaN);
                     }
                 });
                 accelWglpRef.current?.update();

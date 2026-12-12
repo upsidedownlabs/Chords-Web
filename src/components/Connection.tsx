@@ -582,23 +582,28 @@ const Connection: React.FC<ConnectionProps> = ({
         workerRef.current?.postMessage({ action: 'write', data: rows, filename, columns: ACCEL_COLUMNS });
     };
 
-    // Rename a recording in IndexedDB; resolves with the name it now has.
-    const renameRecording = (filename: string, newFilename: string) =>
-        new Promise<string>((resolve) => {
+    // Rename the files of a recording in IndexedDB (they keep one shared
+    // collision suffix); resolves with the names they now have. Uses its own
+    // listener, not onmessage, so a download or delete started meanwhile
+    // (which replaces onmessage) cannot swallow the reply.
+    const renameRecording = (base: string, newBase: string, files: string[]) =>
+        new Promise<string[]>((resolve) => {
             if (!workerRef.current) initializeWorker();
             const worker = workerRef.current;
-            if (!worker) return resolve(filename);
-            worker.onmessage = (event) => {
+            if (!worker) return resolve(files);
+            const onReply = (event: MessageEvent) => {
                 const reply = event.data;
-                if (reply.action !== 'renameFile' || reply.filename !== filename) return;
+                if (reply.action !== 'renameRecording' || reply.base !== base) return;
+                worker.removeEventListener('message', onReply);
                 if (!reply.success) {
-                    toast.error(`Could not rename '${filename}': ${reply.error}`);
-                    resolve(filename);
+                    toast.error(`Could not rename '${base}': ${reply.error}`);
+                    resolve(files);
                 } else {
-                    resolve(reply.newFilename);
+                    resolve(reply.renamed);
                 }
             };
-            worker.postMessage({ action: 'renameFile', filename, newFilename });
+            worker.addEventListener('message', onReply);
+            worker.postMessage({ action: 'renameRecording', base, newBase, files });
         });
 
     // Keep letters, digits, "-" and "_"; spaces become "_".
@@ -1425,6 +1430,7 @@ const Connection: React.FC<ConnectionProps> = ({
             }
 
             // NPG Lite Band: stream the accelerometer too, if the device has one.
+            await releaseIMU(); // a subscription left from an earlier attempt
             let hasAccel = false;
             try {
                 const imuChar = await service.getCharacteristic(IMU_CHAR_UUID);
@@ -1504,7 +1510,21 @@ const Connection: React.FC<ConnectionProps> = ({
 
         } catch (error) {
             console.log("Error: " + (error instanceof Error ? error.message : error));
+            await releaseIMU(); // setup failed after subscribing to the accelerometer
             setIsfftLoading(false);
+        }
+    }
+
+    // Remove the accelerometer listener and stop its notifications.
+    async function releaseIMU(): Promise<void> {
+        const imu = imuCharRef.current;
+        if (!imu) return;
+        imuCharRef.current = null;
+        try {
+            imu.char.removeEventListener("characteristicvaluechanged", imu.handler);
+            await imu.char.stopNotifications();
+        } catch (error) {
+            console.log("Error stopping accelerometer notifications:", error);
         }
     }
 
@@ -1529,6 +1549,8 @@ const Connection: React.FC<ConnectionProps> = ({
             // (detected via the no-samples-received watchdog), and either
             // way stale state shouldn't carry into the next connection.
             isRecordingRef.current = false;
+            flushAccelBuffer(); // keep the accelerometer rows not yet written
+            accelFileNameRef.current = "";
             setIsDisplay(true);
             onPauseChange(true);
             setIsPauseState(false);
@@ -1565,16 +1587,7 @@ const Connection: React.FC<ConnectionProps> = ({
             dataChar.removeEventListener("characteristicvaluechanged", handleNotification);
 
             // Stop accelerometer notifications if they exist
-            if (imuCharRef.current) {
-                try {
-                    const { char, handler } = imuCharRef.current;
-                    char.removeEventListener("characteristicvaluechanged", handler);
-                    await char.stopNotifications();
-                } catch (error) {
-                    console.log("Error stopping accelerometer notifications:", error);
-                }
-                imuCharRef.current = null;
-            }
+            await releaseIMU();
 
             // Stop battery notifications if they exist
             if (batteryCharacteristicRef.current) {
@@ -1899,6 +1912,7 @@ const Connection: React.FC<ConnectionProps> = ({
 
         flushAccelBuffer();
         const files = [currentFileNameRef.current, accelFileNameRef.current].filter(Boolean);
+        const base = currentFileNameRef.current.replace(/\.csv$/i, "");
         accelFileNameRef.current = "";
 
         // Name typed during the recording: it replaces the "ChordsWeb" prefix,
@@ -1909,10 +1923,8 @@ const Connection: React.FC<ConnectionProps> = ({
 
         // Re-fetch datasets from IndexedDB after recording stops
         const fetchData = async () => {
-            if (name) {
-                for (const file of files) {
-                    await renameRecording(file, file.replace(/^ChordsWeb/, name));
-                }
+            if (name && base) {
+                await renameRecording(base, base.replace(/^ChordsWeb/, name), files);
             }
             const data = await getFileCountFromIndexedDB();
             setDatasets(data); // Update datasets with the latest data

@@ -32,9 +32,10 @@ export class HighPassFilter {
         this.currentSamplingRate = samplingRate;
     }
 
-    // Process the input sample through the appropriate high-pass filter
+    // Process the input sample through the appropriate high-pass filter.
+    // type 0 = off: the raw input is returned, but the filter history keeps
+    // running so turning it back on starts from the current baseline.
     process(input: number, type: number): number {
-        if (!type) return input;
         let output = input;
 
         switch (this.currentSamplingRate) {
@@ -72,10 +73,11 @@ export class HighPassFilter {
                 break;
 
             default:
+                if (!type) return input;
                 throw new Error(`Unsupported sampling rate: ${this.currentSamplingRate}. Only 250Hz, 500Hz and 1000Hz are supported.`);
         }
 
-        return output;
+        return type ? output : input;
     }
 }
 
