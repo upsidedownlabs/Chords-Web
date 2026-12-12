@@ -1,4 +1,5 @@
 "use client";
+import { decodeImu, type ImuRow } from "./plotTiming";
 import React, { useState, useRef, useCallback, useEffect } from "react";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -89,7 +90,7 @@ interface ConnectionProps {
     currentSnapshot: number;
     Zoom: number;
     snapShotRef: React.RefObject<boolean[]>;
-    accelstream?: (x: number, y: number, z: number) => void; // NPG Lite Band accelerometer samples (raw int16)
+    accelstream?: (rows: ImuRow[]) => void; // NPG Lite Band accelerometer samples (raw int16)
     Accel?: (isAvailable: boolean) => void; // whether the connected device streams accelerometer data
 }
 
@@ -1077,9 +1078,7 @@ const Connection: React.FC<ConnectionProps> = ({
     // NPG Lite Band: accelerometer (LIS3DH) notifications. Each notification
     // holds one or more 7-byte records: 1 counter + int16 X, Y, Z (big-endian).
     const IMU_CHAR_UUID = "5a153fa9-7be0-400c-8ef8-d84502b31c4d";
-    const IMU_SAMPLE_SIZE = 7;
     const imuCharRef = useRef<EventTarget | null>(null);
-
 
     let prevSampleCounter: number | null = null;
     const samplesReceivedRef = useRef(0);
@@ -1184,17 +1183,14 @@ const Connection: React.FC<ConnectionProps> = ({
         const target = event.target as BluetoothRemoteGATTCharacteristicExtended;
         const value = target.value;
         if (!value) return;
-        const recording = isRecordingRef.current && accelFileNameRef.current !== "";
-        const count = Math.floor(value.byteLength / IMU_SAMPLE_SIZE);
-        for (let s = 0; s < count; s++) {
-            const b = s * IMU_SAMPLE_SIZE;
-            const x = value.getInt16(b + 1, false);
-            const y = value.getInt16(b + 3, false);
-            const z = value.getInt16(b + 5, false);
-            accelstream?.(x, y, z);
-            if (recording) accelBufferRef.current.push([value.getUint8(b), x, y, z]);
+        const { rows, trailingBytes } = decodeImu(value);
+        if (trailingBytes || !rows.length) console.warn("Malformed IMU notification", value.byteLength);
+        // Recording consumes every complete raw row, independent of display pacing or pause.
+        if (isRecordingRef.current && accelFileNameRef.current) {
+            accelBufferRef.current.push(...rows);
+            if (accelBufferRef.current.length >= ACCEL_FLUSH_SIZE) flushAccelBuffer();
         }
-        if (recording && accelBufferRef.current.length >= ACCEL_FLUSH_SIZE) flushAccelBuffer();
+        accelstream?.(rows);
     }
 
     // (Re)build the BLE filters for a sampling rate. New instances, so no

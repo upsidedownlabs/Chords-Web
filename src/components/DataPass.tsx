@@ -1,5 +1,6 @@
 "use client";
 
+import type { ImuRow } from "./plotTiming";
 import Connection from "./Connection";
 import Steps from "./Steps";
 import React, { useState, useCallback, useRef } from "react";
@@ -52,8 +53,8 @@ const DataPass = () => {
   }, []);
   // Accelerometer samples go to the Chords visualizer only; the other views
   // have no accelerometer panel, so `updateAccel` is absent there.
-  const accelstream = useCallback((x: number, y: number, z: number) => {
-    canvasRef.current?.updateAccel?.(x, y, z);
+  const accelstream = useCallback((rows: ImuRow[]) => {
+    canvasRef.current?.updateAccel?.(rows);
   }, []);
   return (
     <div className="flex flex-col h-screen m-0 p-0 bg-g ">

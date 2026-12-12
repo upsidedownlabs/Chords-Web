@@ -12,14 +12,7 @@ import { BitSelection } from "./DataPass";
 import { WebglPlot, ColorRGBA, WebglLine } from "webgl-plot";
 import { lightThemeColors, darkThemeColors, accelThemeColors } from "./Colors";
 
-// NPG Lite Band accelerometer (LIS3DH): raw int16 at 16384 LSB/g. The panel
-// shows ±2 g. It is drawn on the channels' time axis (same time base and
-// cursor): its samples, which arrive in FIFO bursts, are played out at the
-// measured sensor rate, one step per channel sample.
-const ACCEL_LSB_PER_G = 16384;
-const ACCEL_DISPLAY_RANGE_G = 2;
-const ACCEL_RATES = [10, 25, 50, 100, 200, 400];
-const ACCEL_DEFAULT_RATE = 100;
+import { AccelClock, ACCEL_DISPLAY_RANGE_G, type ImuRow } from "./plotTiming";
 
 interface CanvasProps {
     pauseRef: React.RefObject<boolean>;
@@ -82,11 +75,7 @@ const Canvas = forwardRef(
         const accelContainerRef = useRef<HTMLDivElement>(null);
         const accelWglpRef = useRef<WebglPlot | null>(null);
         const accelLinesRef = useRef<WebglLine[]>([]);
-        const accelRateRef = useRef<number>(ACCEL_DEFAULT_RATE); // measured sensor rate
-        const accelCountRef = useRef<number>(0);
-        const accelQueueRef = useRef<number[][]>([]); // received, not yet drawn ([x, y, z], scaled)
-        const accelCurrentRef = useRef<number[] | null>(null); // value shown at the current channel sample
-        const accelPaceRef = useRef<number>(0); // accelerometer samples due, in fractions
+        const accelClock = useRef(new AccelClock());
         // Accelerometer samples ([x, y, z], scaled) of each of the 6 snapshot
         // windows, filled alongside the channel windows (array3DRef) so
         // stepping back while paused shows the matching accelerometer data.
@@ -94,7 +83,6 @@ const Canvas = forwardRef(
         // window aligned with the channels; drawn as a gap).
         const accelSnapshotsRef = useRef<(number[] | null)[][]>(Array.from({ length: 6 }, () => []));
         const accelFrozenRef = useRef<FrozenLines | null>(null); // accel panel at the moment of pausing
-        const accelWindowStartRef = useRef<number>(0);
 
         //select point
         const getpoints = useCallback((bits: BitSelection): number => {
@@ -212,7 +200,7 @@ const Canvas = forwardRef(
                     }
 
                     if (pauseRef.current) {
-                        const accel = accelEnabled ? nextAccelValue() : undefined;
+                        const accel = accelEnabled ? accelClock.current.tick(currentSamplingRate) : undefined;
                         processIncomingData(data, accel);
                         updatePlots(data, Zoom);
                         if (accel !== undefined) plotAccel(accel);
@@ -229,53 +217,14 @@ const Canvas = forwardRef(
                     }
                     previousCounterRef.current = data[0]; // Update the previous counter with the current counter
                 },
-                updateAccel(x: number, y: number, z: number) {
-                    measureAccelRate();
-                    if (!pauseRef.current) return; // paused: nothing is drawn
-                    const scale = (v: number) =>
-                        Math.max(-1, Math.min(1, v / ACCEL_LSB_PER_G / ACCEL_DISPLAY_RANGE_G));
-                    const queue = accelQueueRef.current;
-                    queue.push([scale(x), scale(y), scale(z)]);
-                    // Keep the delay bounded: drop the oldest beyond ~0.5 s.
-                    const max = Math.max(8, Math.round(accelRateRef.current / 2));
-                    if (queue.length > max) queue.splice(0, queue.length - max);
+                updateAccel(rows: ImuRow[]) {
+                    if (!accelEnabled || !pauseRef.current || !rows.length) return;
+                    const dropped = accelClock.current.receive(rows, performance.now());
+                    if (dropped) console.warn(`ACCEL plot skipped ${dropped} queued readings; raw recording unaffected`);
                 },
             }),
             [Zoom, numChannels, timeBase, accelEnabled, currentSamplingRate]
         );
-
-        // Called once per channel sample: advance the accelerometer by
-        // accelRate / samplingRate samples and return the value to draw.
-        const nextAccelValue = (): number[] | null => {
-            const queue = accelQueueRef.current;
-            accelPaceRef.current += accelRateRef.current / (currentSamplingRate || 500);
-            while (accelPaceRef.current >= 1) {
-                if (queue.length === 0) {
-                    accelPaceRef.current = 0; // nothing received yet: hold the last value
-                    break;
-                }
-                accelCurrentRef.current = queue.shift()!;
-                accelPaceRef.current -= 1;
-            }
-            return accelCurrentRef.current;
-        };
-
-        // Samples arrive in bursts (the sensor FIFO), so count them over 2 s
-        // windows and snap to the nearest sensor rate.
-        const measureAccelRate = () => {
-            const now = Date.now();
-            if (accelWindowStartRef.current === 0) accelWindowStartRef.current = now;
-            accelCountRef.current++;
-            const secs = (now - accelWindowStartRef.current) / 1000;
-            if (secs >= 2) {
-                const perSec = accelCountRef.current / secs;
-                const rate = ACCEL_RATES.reduce((best, r) =>
-                    Math.abs(Math.log(r / perSec)) < Math.abs(Math.log(best / perSec)) ? r : best);
-                accelRateRef.current = rate;
-                accelCountRef.current = 0;
-                accelWindowStartRef.current = now;
-            }
-        };
 
         // Draw at the point the channels just drew (their sweep has already
         // moved one on), so both panels share the cursor.
@@ -349,24 +298,15 @@ const Canvas = forwardRef(
             accelWglpRef.current = wglp;
             accelLinesRef.current = lines;
             accelFrozenRef.current = null;
-            accelQueueRef.current = [];
-            accelPaceRef.current = 0;
         };
 
         useEffect(() => {
             createAccelCanvas();
         }, [accelEnabled, theme, timeBase, currentSamplingRate]);
 
-        // Accelerometer history is dropped only when the panel is turned on or
-        // off (window changes are handled with the channel history above), not
-        // when the display is rebuilt (theme, resize).
         useEffect(() => {
-            if (!accelEnabled) {
-                accelCountRef.current = 0;
-                accelWindowStartRef.current = 0;
-            }
-            accelSnapshotsRef.current = Array.from({ length: 6 }, () => []);
-        }, [accelEnabled]);
+            accelClock.current = new AccelClock();
+        }, [accelEnabled, currentSamplingRate]);
 
         const createCanvasElements = () => {
             const container = canvasContainerRef.current;
