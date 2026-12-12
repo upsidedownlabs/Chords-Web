@@ -10,79 +10,42 @@
 // filter_gen.py provides C/C++ type functions which we have converted to TS
 
 export class HighPassFilter {
-    // State variables for the filter
-    private z1: number;
-    private z2: number;
-    private x1: number;
-    private currentSamplingRate: number;
+    private z1 = 0;
+    private z2 = 0;
+    private a1 = 0;
+    private a2 = 0;
+    private gain = 0;
+    private currentSamplingRate = 0;
 
-    constructor() {
-        this.z1 = 0;
-        this.z2 = 0;
-        this.x1 = 0;
-        this.currentSamplingRate = 0;
+    setSamplingRate(rate: number): void {
+        if (this.currentSamplingRate === rate) return;
+        this.currentSamplingRate = rate;
+        this.z1 = this.z2 = 0;
+        // Prewarp the 0.1 Hz Butterworth cutoff. Rounded coefficients leaked
+        // DC at 250 Hz; keep the exact numerator ratio 1 : -2 : 1.
+        const k = Math.tan(Math.PI * 0.1 / rate);
+        this.gain = 1 / (1 + Math.SQRT2 * k + k * k);
+        this.a1 = 2 * (k * k - 1) * this.gain;
+        this.a2 = (1 - Math.SQRT2 * k + k * k) * this.gain;
     }
 
-    // Set the sampling rate (250, 500 or 1000 Hz)
-    setSamplingRate(samplingRate: number): void {
-        if (this.currentSamplingRate !== samplingRate) {
-            // flush history because the biquad coefficients changed
-            this.z1 = this.z2 = this.x1 = 0;
-        }
-        this.currentSamplingRate = samplingRate;
-    }
-
-    // Process the input sample through the appropriate high-pass filter.
-    // type 0 = off: the raw input is returned, but the filter history keeps
-    // running so turning it back on starts from the current baseline.
     process(input: number, type: number): number {
-        let output = input;
-
-        switch (this.currentSamplingRate) {
-            case 250:
-                // High-Pass Butterworth IIR digital filter for 250Hz
-                // Sampling rate: 250.0 Hz, frequency: 0.1 Hz.
-                {
-                    this.x1 = output - (-1.99644570 * this.z1) - (0.99645200 * this.z2);
-                    output = (0.99822443 * this.x1) + (-1.99644885 * this.z1) + (0.99822443 * this.z2);
-                    this.z2 = this.z1;
-                    this.z1 = this.x1;
-                }
-                break;
-
-            case 500:
-                // High-Pass Butterworth IIR digital filter for 500Hz
-                // Sampling rate: 500.0 Hz, frequency: 0.1 Hz.
-                {
-                    this.x1 = output - (-1.99822285 * this.z1) - (0.99822443 * this.z2);
-                    output = (0.99911182 * this.x1) + (-1.99822364 * this.z1) + (0.99911182 * this.z2);
-                    this.z2 = this.z1;
-                    this.z1 = this.x1;
-                }
-                break;
-
-            case 1000:
-                // High-Pass Butterworth IIR digital filter for 1000Hz
-                // Sampling rate: 1000.0 Hz, frequency: 0.1 Hz.
-                {
-                    this.x1 = output - (-1.99911142 * this.z1) - (0.99911182 * this.z2);
-                    output = (0.99955581 * this.x1) + (-1.99911162 * this.z1) + (0.99955581 * this.z2);
-                    this.z2 = this.z1;
-                    this.z1 = this.x1;
-                }
-                break;
-
-            default:
-                if (!type) return input;
-                throw new Error(`Unsupported sampling rate: ${this.currentSamplingRate}. Only 250Hz, 500Hz and 1000Hz are supported.`);
+        const rate = this.currentSamplingRate;
+        if (rate !== 250 && rate !== 500 && rate !== 1000) {
+            if (!type) return input;
+            throw new Error(`Unsupported sampling rate: ${rate}. Only 250Hz, 500Hz and 1000Hz are supported.`);
         }
-
+        // Keep tracking the baseline during bypass.
+        const x = input - this.a1 * this.z1 - this.a2 * this.z2;
+        const output = this.gain * (x - 2 * this.z1 + this.z2);
+        this.z2 = this.z1;
+        this.z1 = x;
         return type ? output : input;
     }
 }
 
-//Notch Filter 50Hz/60Hz
 export class EXGFilter {
+    private mode = 0;
     // Properties to hold the state of the filter
     private z1: number;
     private z2: number;
@@ -119,6 +82,7 @@ export class EXGFilter {
     //4.EMG
     // function to apply the 
     setbits(bits: string, currentSamplingRate: number): void {
+        if (currentSamplingRate !== this.currentSamplingRate) this.mode = 0;
         this.currentSamplingRate = currentSamplingRate;
         this.bits = bits;
         this.bitsPoints = Math.pow(2, parseInt(bits)
@@ -127,6 +91,11 @@ export class EXGFilter {
     }
 
     process(input: number, type: number): number {
+        // Delay state belongs to one set of coefficients only.
+        if (type !== this.mode) {
+            this.z1 = this.z2 = 0;
+            this.mode = type;
+        }
         if (!type) return input * this.yScale;
         let output = input;
         let chData = 0;
@@ -152,8 +121,8 @@ export class EXGFilter {
                         break;
                     case 3: // EEG Sampling rate: 500.0 Hz, frequency: 45.0 Hz.
                         // Filter is order 2, implemented as second-order sections (biquads).
-                        this.x3 = output - (-0.51930341 * this.z1) - (0.21965398 * this.z2);
-                        output = 0.17508764 * this.x3 + 0.35017529 * this.z1 + 0.17508764 * this.z2;
+                        this.x3 = output - (-1.22465158 * this.z1) - (0.45044543 * this.z2);
+                        output = 0.05644846 * this.x3 + 0.11289692 * this.z1 + 0.05644846 * this.z2;
                         this.z2 = this.z1;
                         this.z1 = this.x3;
                         chData = output * this.yScale;
@@ -256,6 +225,7 @@ export class EXGFilter {
 }
 
 export class Notch {
+    private mode = 0;
     // Properties to hold the state of the filter sections
     private z1_1: number;
     private z2_1: number;
@@ -279,11 +249,16 @@ export class Notch {
     }
 
     setbits(currentSamplingRate: number): void {
+        if (currentSamplingRate !== this.currentSamplingRate) this.mode = 0;
         this.currentSamplingRate = currentSamplingRate;
     }
 
     // Method to apply the filter
     process(input: number, type: number): number {
+        if (type !== this.mode) {
+            this.z1_1 = this.z2_1 = this.z1_2 = this.z2_2 = 0;
+            this.mode = type;
+        }
         if (!type) return input;
         let output = input;
         switch (this.currentSamplingRate) {
