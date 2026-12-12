@@ -18,7 +18,7 @@ function mount() {
     const body = source.slice(0, source.indexOf('    const viewControls =')).replaceAll('import.meta.url', "'https://localhost/'");
     const { outputText } = ts.transpileModule(body + `
         return { handleRecord, processSample, handleIMUNotification, disconnect, readData,
-            imuCharRef, connectedDeviceRef, readerRef, isDeviceConnectedRef, endTimeRef,
+            imuCharRef, bleRef, readerRef, isDeviceConnectedRef, endTimeRef,
             maxCanvasElementCountRef, deviceConfigRef, notchFiltersRef, onehighRef, EXGFiltersRef,
             recordingNameRef, workerRef, downloadRecording };
     }; export default Connection;`, {
@@ -32,14 +32,15 @@ function mount() {
         useState: value => [value, noop], useReducer: () => [0, noop], useEffect: noop,
     };
     const mocks = { ...hooks, default: hooks, Notch: Filter, EXGFilter: Filter, HighPassFilter: Filter,
-        useTheme: () => ({}), useRouter: noop, toast: { success: noop, warning: noop, error: e => errors.push(e) },
+        useTheme: () => ({}), useRouter: noop, toast: { success: noop, message: noop, warning: noop, error: e => errors.push(e) },
         saveAs: (...args) => downloads.push(args) };
     class Worker {
         postMessage(msg) { messages.push(structuredClone(msg)); }
         addEventListener() {}
     }
     const mod = {};
-    new Function('exports', 'require', 'Worker', outputText)(mod, () => mocks, Worker);
+    new Function('exports', 'require', 'Worker', outputText)(mod,
+        id => id === './plotTiming' ? require('../src/components/plotTiming.ts') : mocks, Worker);
     function render() {
         index = 0;
         return mod.default(new Proxy({ selectedChannels: [1] }, { get: (obj, k) => obj[k] ?? noop }));
@@ -98,12 +99,14 @@ test('time limit closes immediately even when React defers state updates', () =>
 test('BLE drop flushes both files exactly once before rename', async () => {
     const { ui, render, messages } = mount();
     ui.imuCharRef.current = {};
-    ui.connectedDeviceRef.current = {};
+    let closed = false;
+    ui.bleRef.current = { close: async () => { closed = true; } };
     ui.handleRecord();
     ui.recordingNameRef.current = 'Arm test';
     ui.processSample(packet(0, 0, 7));
     ui.handleIMUNotification({ target: { value: packet(1, 255, 255, 0, 2, 0, 3) } });
     await render().disconnect();
+    assert.equal(closed, true);
     assert.deepEqual(writes(messages).map(m => m.data), [[[0, 7]], [[1, -1, 2, 3]]]);
     const rename = messages.find(m => m.action === 'renameRecording');
     assert.deepEqual(rename.files, writes(messages).map(m => m.filename));
