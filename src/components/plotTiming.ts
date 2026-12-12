@@ -73,3 +73,54 @@ export class AccelClock {
         return this.current;
     }
 }
+
+// Each row is one signal tick, with optional XYZ columns. Redraws read the
+// same rows as live drawing; neither replay nor resize advances either clock.
+export class Sweep {
+    private active: number[][] = [];
+    private history: number[][][] = [];
+    private previous?: number;
+    private interrupted = false;
+
+    private size: number;
+    private ready: boolean[];
+
+    constructor(size: number, ready: boolean[]) {
+        this.size = size;
+        this.ready = ready;
+        ready.fill(false);
+    }
+
+    interrupt() {
+        this.interrupted = this.previous !== undefined;
+    }
+
+    push(data: number[], channels: number[], nextAccel: () => number[] | null,
+         draw: (position: number, row: number[]) => void) {
+        // Signal packets use a uint8 sample counter. A repeat or backward jump
+        // is ambiguous: break the line rather than infer nearly a full cycle.
+        const delta = this.previous === undefined ? 1 : (data[0] - this.previous + 256) % 256;
+        this.previous = data[0];
+        const gaps = !this.interrupted && delta > 0 && delta < 128 ? delta - 1 : 1;
+        for (let i = 0; i <= gaps; i++) {
+            const row = channels.map(ch => i === gaps ? data[ch] ?? NaN : NaN);
+            const accel = this.interrupted ? null : nextAccel();
+            this.interrupted = false;
+            if (accel) row.push(...accel);
+            draw(this.active.length, row);
+            this.active.push(row);
+            if (this.active.length === this.size) {
+                this.history.unshift(this.active);
+                if (this.history.length > 5) this.history.pop();
+                this.ready[this.history.length - 1] = true;
+                this.active = [];
+            }
+        }
+    }
+
+    at(snapshot: number, position: number) {
+        if (snapshot) return this.history[snapshot - 1]?.[position];
+        if (position === this.active.length) return undefined;
+        return this.active[position] ?? this.history[0]?.[position];
+    }
+}
