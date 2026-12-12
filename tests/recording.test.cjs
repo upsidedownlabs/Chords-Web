@@ -20,7 +20,7 @@ function mount() {
         return { handleRecord, processSample, handleIMUNotification, disconnect, readData,
             imuCharRef, connectedDeviceRef, readerRef, isDeviceConnectedRef, endTimeRef,
             maxCanvasElementCountRef, deviceConfigRef, notchFiltersRef, onehighRef, EXGFiltersRef,
-            recordingNameRef, workerRef, saveDataByFilename, saveAllDataAsZip };
+            recordingNameRef, workerRef, downloadRecording };
     }; export default Connection;`, {
         fileName: 'Connection.tsx',
         compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -52,6 +52,24 @@ function mount() {
 
 const packet = (...bytes) => new DataView(Uint8Array.from(bytes).buffer);
 const writes = messages => messages.filter(m => m.action === 'write');
+
+test('overlapping downloads keep their own filename and surface failed writes', async () => {
+    const { ui, messages, errors, downloads } = mount();
+    ui.handleRecord();
+    ui.processSample(packet(1, 0, 4));
+    ui.handleRecord();
+    ui.downloadRecording('A.csv');
+    ui.downloadRecording('B.csv');
+    const worker = ui.workerRef.current;
+    for (const { action, filename, requestId } of messages) {
+        worker.onmessage({ data: { requestId, action, filename, allData: [],
+            error: action === 'write' ? 'Quota exceeded' : undefined,
+            blob: action === 'saveDataByFilename' ? `data:${filename}` : undefined } });
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(downloads, [['data:A.csv', 'A.csv'], ['data:B.csv', 'B.csv']]);
+    assert.match(errors.join(' '), /Quota exceeded/);
+});
 
 test('BLE: 520 then 480 rows in rapid succession survive rerenders without mixing', () => {
     const { ui, render, messages } = mount();

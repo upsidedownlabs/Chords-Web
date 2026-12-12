@@ -505,56 +505,66 @@ const Connection: React.FC<ConnectionProps> = ({
         }
     };
     const workerRef = useRef<Worker | null>(null);
-    const initializeWorker = () => {
-        if (!workerRef.current) {
-            workerRef.current = new Worker(new URL('../../workers/indexedDBWorker.ts', import.meta.url), {
-                type: 'module',
+    const nextRequestRef = useRef(0);
+    type RecordingReply = { error?: string; blob?: Blob; allData?: string[] };
+    const pendingRef = useRef(new Map<number, (reply: RecordingReply) => void>());
+
+    // A single worker queues writes, rename, list and downloads. A later click
+    // must not replace the handler for an earlier request still in flight.
+    const requestRecording = async (action: string, payload: Record<string, unknown> = {}) => {
+        const requestId = ++nextRequestRef.current;
+        const pending = pendingRef.current;
+        try {
+            if (!workerRef.current) {
+                const worker = new Worker(new URL('../../workers/indexedDBWorker.ts', import.meta.url), {
+                    type: 'module',
+                });
+                workerRef.current = worker;
+                worker.onmessage = ({ data }) => {
+                    pending.get(data.requestId)?.(data);
+                    pending.delete(data.requestId);
+                };
+                worker.onerror = worker.onmessageerror = () => {
+                    worker.terminate();
+                    workerRef.current = null;
+                    for (const resolve of pending.values()) resolve({ error: 'Recording worker failed.' });
+                    pending.clear();
+                };
+            }
+            const worker = workerRef.current;
+            const reply = await new Promise<RecordingReply>((resolve) => {
+                pending.set(requestId, resolve);
+                worker.postMessage({ action, requestId, ...payload });
             });
+            if (reply.error) throw new Error(reply.error);
+            return reply;
+        } catch (error) {
+            pending.delete(requestId);
+            const detail = error instanceof Error ? error.message : String(error);
+            if (action === 'write') {
+                toast.error(`Recording '${payload.filename}' may be incomplete: ${detail}`);
+                if (payload.filename === currentFileNameRef.current || payload.filename === accelFileNameRef.current) {
+                    stopRecording();
+                }
+            } else {
+                toast.error(`Recording ${action} failed: ${detail}`);
+            }
         }
     };
-    const setCanvasCountInWorker = useCallback((canvasCount: number) => {
-        if (!workerRef.current) {
-            initializeWorker();
-        }
-        // Update parent canvasCount only when it differs to avoid unnecessary rerenders
+
+    useEffect(() => {
         const newCount = selectedChannels.length;
-        if (typeof setCanvasCount === 'function' && newCount !== canvasCount) {
+        if (typeof setCanvasCount === 'function' && newCount !== canvasElementCountRef.current) {
             setCanvasCount(newCount);
         }
-
-        // Send canvasCount independently to the worker
-        workerRef.current?.postMessage({ action: 'setCanvasCount', canvasCount: canvasElementCountRef.current });
     }, [selectedChannels, setCanvasCount]);
-
-    // Run the canvas count sync after render (and when selectedChannels change)
-    useEffect(() => {
-        setCanvasCountInWorker(canvasElementCountRef.current);
-    }, [setCanvasCountInWorker]);
-
-    const setSelectedChannelsInWorker = (selectedChannels: number[]) => {
-        if (!workerRef.current) {
-            initializeWorker();
-        }
-
-        // Send selectedChannels independently to the worker
-        workerRef.current?.postMessage({
-            action: 'setSelectedChannels',
-            selectedChannels: selectedChannels,
-        });
-
-    };
-    useEffect(() => {
-        const channels = FFTDeviceConnected || ECGDeviceConnected ? [selectedChannel] : selectedChannels;
-        setSelectedChannelsInWorker(channels);
-    }, [FFTDeviceConnected, ECGDeviceConnected, selectedChannel, selectedChannels]);
 
     const flushRecordingRows = () => {
         const data = recordingRowsRef.current;
         const filename = currentFileNameRef.current;
         if (!data.length || !filename) return;
-        if (!workerRef.current) initializeWorker();
-        workerRef.current?.postMessage({ action: 'write', data, filename });
         recordingRowsRef.current = [];
+        void requestRecording('write', { data, filename });
     };
 
     const recordRow = (row: number[]) => {
@@ -575,137 +585,43 @@ const Connection: React.FC<ConnectionProps> = ({
         const filename = accelFileNameRef.current;
         if (rows.length === 0 || !filename) return;
         accelBufferRef.current = [];
-        if (!workerRef.current) initializeWorker();
-        workerRef.current?.postMessage({ action: 'write', data: rows, filename, columns: ACCEL_COLUMNS });
+        void requestRecording('write', { data: rows, filename, columns: ACCEL_COLUMNS });
     };
-
-    // Rename the files of a recording in IndexedDB (they keep one shared
-    // collision suffix); resolves with the names they now have. Uses its own
-    // listener, not onmessage, so a download or delete started meanwhile
-    // (which replaces onmessage) cannot swallow the reply.
-    const renameRecording = (base: string, newBase: string, files: string[]) =>
-        new Promise<string[]>((resolve) => {
-            if (!workerRef.current) initializeWorker();
-            const worker = workerRef.current;
-            if (!worker) return resolve(files);
-            const onReply = (event: MessageEvent) => {
-                const reply = event.data;
-                if (reply.action !== 'renameRecording' || reply.base !== base) return;
-                worker.removeEventListener('message', onReply);
-                if (!reply.success) {
-                    toast.error(`Could not rename '${base}': ${reply.error}`);
-                    resolve(files);
-                } else {
-                    resolve(reply.renamed);
-                }
-            };
-            worker.addEventListener('message', onReply);
-            worker.postMessage({ action: 'renameRecording', base, newBase, files });
-        });
 
     // Keep letters, digits, "-" and "_"; spaces become "_".
     const sanitizeRecordingName = (name: string) =>
         name.trim().replace(/\s+/g, "_").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 50);
 
-    const saveAllDataAsZip = async () => {
-        try {
-            if (workerRef.current) {
-                workerRef.current.postMessage({ action: 'saveAsZip', canvasCount, selectedChannels });
+    const refreshDatasets = async () => {
+        const reply = await requestRecording('getFileCountFromIndexedDB');
+        if (reply?.allData) setDatasets(reply.allData);
+    };
 
-                workerRef.current.onmessage = async (event) => {
-                    const { action, blob, error } = event.data;
-
-                    if (action === 'saveAsZip' && blob) {
-                        saveAs(blob, 'ChordsWeb.zip');
-                        toast.success("Data successfully downloaded as ZIP.");
-                    } else if (error) {
-                        console.warn(error);
-                        toast.error(`Error while creating ZIP: ${error}`);
-                    }
-                };
-            }
-        } catch (error) {
-            console.warn('Error while saving ZIP file:', error);
+    const downloadRecording = async (filename?: string) => {
+        if (isRecordingRef.current) {
+            toast.warning("Stop recording before downloading files.");
+            return;
+        }
+        const channels = FFTDeviceConnected || ECGDeviceConnected ? [selectedChannel] : selectedChannels;
+        const reply = await requestRecording(filename ? 'saveDataByFilename' : 'saveAsZip', {
+            filename, selectedChannels: channels,
+        });
+        if (reply?.blob) {
+            saveAs(reply.blob, filename ?? 'ChordsWeb.zip');
+            toast.success("File downloaded successfully.");
         }
     };
 
-    // Function to handle saving data by filename
-    const saveDataByFilename = async (filename: string, canvasCount: number, selectChannel: number[]) => {
-        if (workerRef.current) {
-            workerRef.current.postMessage({ action: "saveDataByFilename", filename, canvasCount, selectChannel });
-            workerRef.current.onmessage = (event) => {
-                const { blob, error } = event.data;
-
-                if (blob) {
-                    saveAs(blob, filename); // FileSaver.js
-                    toast.success("File downloaded successfully.");
-                } else if (error) {
-                    console.warn("Worker error:", error);
-                    toast.error(`Error during file download: ${error}`);
-                }
-            };
-
-            workerRef.current.onerror = (error) => {
-                console.warn("Worker error:", error);
-                toast.error("An unexpected worker error occurred.");
-            };
-        } else {
-            console.warn("Worker reference is null.");
-            toast.error("Worker is not available.");
+    const deleteRecording = async (filename?: string) => {
+        if (isRecordingRef.current) {
+            toast.warning("Stop recording before deleting files.");
+            return;
         }
-
+        if (await requestRecording(filename ? 'deleteFile' : 'deleteAll', { filename })) {
+            setDatasets(prev => filename ? prev.filter(file => file !== filename) : []);
+            toast.success(filename ? `File '${filename}' deleted successfully.` : 'All files deleted successfully.');
+        }
     };
-
-    const deleteFileByFilename = async (filename: string) => {
-        if (!workerRef.current) initializeWorker();
-
-        return new Promise<void>((resolve, reject) => {
-            workerRef.current?.postMessage({ action: 'deleteFile', filename });
-
-            workerRef.current!.onmessage = (event) => {
-                const { success, action, error } = event.data;
-
-                if (action === 'deleteFile') {
-                    if (success) {
-                        toast.success(`File '${filename}' deleted successfully.`);
-
-                        setDatasets((prev) => prev.filter((file) => file !== filename)); // Update datasets
-                        resolve();
-                    } else {
-                        console.warn(`Failed to delete file '${filename}': ${error}`);
-                        reject(new Error(error));
-                    }
-                }
-            };
-        });
-    };
-
-    const deleteAllDataFromIndexedDB = async () => {
-        if (!workerRef.current) initializeWorker();
-
-        return new Promise<void>((resolve, reject) => {
-            workerRef.current?.postMessage({ action: 'deleteAll' });
-
-            workerRef.current!.onmessage = (event) => {
-                const { success, action, error } = event.data;
-
-                if (action === 'deleteAll') {
-                    if (success) {
-                        toast.success(`All files deleted successfully.`);
-                        setDatasets([]); // Clear all datasets from state
-                        resolve();
-                    } else {
-                        console.warn('Failed to delete all files:', error);
-                        reject(new Error(error));
-                    }
-                }
-            };
-        });
-    };
-
-
-
-    //////////////////////////////////////////
 
     const handlecustomTimeInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
         // Update custom time input with only numeric values
@@ -1041,8 +957,7 @@ const Connection: React.FC<ConnectionProps> = ({
             isDeviceConnectedRef.current = true;
             portRef.current = port;
 
-            const data = await getFileCountFromIndexedDB();
-            setDatasets(data);
+            void refreshDatasets();
             readData();
 
             await navigator.wakeLock.request("screen");
@@ -1055,36 +970,6 @@ const Connection: React.FC<ConnectionProps> = ({
         }
         setIsLoading(false);
     };
-
-    const getFileCountFromIndexedDB = async (): Promise<any[]> => {
-        if (!workerRef.current) {
-            initializeWorker();
-        }
-
-        return new Promise((resolve, reject) => {
-            if (workerRef.current) {
-                workerRef.current.postMessage({ action: 'getFileCountFromIndexedDB' });
-
-                workerRef.current.onmessage = (event) => {
-                    // Only this request's reply: e.g. 'writeComplete' messages
-                    // from an ongoing recording arrive here too.
-                    if (event.data.action !== 'getFileCountFromIndexedDB' && !event.data.error) return;
-                    if (event.data.allData) {
-                        resolve(event.data.allData);
-                    } else if (event.data.error) {
-                        reject(event.data.error);
-                    }
-                };
-
-                workerRef.current.onerror = (error) => {
-                    reject(`Error in worker: ${error.message}`);
-                };
-            } else {
-                reject('Worker is not initialized');
-            }
-        });
-    };
-
 
     // After a firmware flash the board reboots (ESP32 USB boards drop off USB
     // and come back), so wait for its already-permitted port to reappear and
@@ -1446,6 +1331,7 @@ const Connection: React.FC<ConnectionProps> = ({
             setRepForgeDeviceConnected(false);
             Connection(true);
             setIsDeviceConnected(true);
+            void refreshDatasets();
             setIsDisplay(true);
             setCanvasCount(1);
             isDeviceConnectedRef.current = true;
@@ -1858,7 +1744,7 @@ const Connection: React.FC<ConnectionProps> = ({
         }
     };
 
-    const stopRecording = async () => {
+    const stopRecording = () => {
         if (!isRecordingRef.current) return;
         isRecordingRef.current = false;
         setRecordingElapsedTime(0);
@@ -1881,16 +1767,11 @@ const Connection: React.FC<ConnectionProps> = ({
         recordingNameRef.current = "";
         setRecordingName("");
 
-        // Re-fetch datasets from IndexedDB after recording stops
-        const fetchData = async () => {
-            if (name && base) {
-                await renameRecording(base, base.replace(/^ChordsWeb/, name), files);
-            }
-            const data = await getFileCountFromIndexedDB();
-            setDatasets(data); // Update datasets with the latest data
-        };
-        // Call fetchData after stopping the recording
-        fetchData();
+        // Both writes are queued before rename, and the list follows rename.
+        if (name && base) {
+            void requestRecording('renameRecording', { base, newBase: base.replace(/^ChordsWeb/, name), files });
+        }
+        void refreshDatasets();
     };
 
     // Function to format time from seconds into a "MM:SS" string format
@@ -2370,7 +2251,7 @@ const Connection: React.FC<ConnectionProps> = ({
                                                     <div className="flex space-x-2">
                                                         {/* Save file by filename */}
                                                         <Button
-                                                            onClick={() => saveDataByFilename(dataset, canvasCount, selectedChannels)}
+                                                            onClick={() => downloadRecording(dataset)}
                                                             className="rounded-xl px-4"
                                                         >
                                                             <Download size={16} />
@@ -2379,7 +2260,7 @@ const Connection: React.FC<ConnectionProps> = ({
                                                         {/* Delete file by filename */}
                                                         <Button
                                                             onClick={() => {
-                                                                deleteFileByFilename(dataset);
+                                                                deleteRecording(dataset);
                                                             }}
                                                             className="rounded-xl px-4"
                                                         >
@@ -2397,13 +2278,13 @@ const Connection: React.FC<ConnectionProps> = ({
                                         {datasets.length > 0 && (
                                             <div className="flex justify-between mt-4">
                                                 <Button
-                                                    onClick={saveAllDataAsZip}
+                                                    onClick={() => downloadRecording()}
                                                     className="rounded-xl p-2 w-full mr-2"
                                                 >
                                                     Download All as Zip
                                                 </Button>
                                                 <Button
-                                                    onClick={deleteAllDataFromIndexedDB}
+                                                    onClick={() => deleteRecording()}
                                                     className="rounded-xl p-2 w-full"
                                                 >
                                                     Delete All

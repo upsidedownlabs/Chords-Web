@@ -1,135 +1,50 @@
 import JSZip from 'jszip';
 
-// Global variables
-let canvasCount = 0;
-let selectedChannels: number[] = [];
-const CHUNK_SIZE = 1000; // Store data in chunks of 1000 arrays
+const CHUNK_SIZE = 1000;
 
-// Handle messages one at a time, in the order they arrive, so a rename sent
-// when a recording stops always runs after the writes queued before it.
+// Reply exactly once per request, even if opening the database fails. The
+// queue orders stop-time writes before rename and subsequent exports.
 let messageQueue: Promise<void> = Promise.resolve();
-self.onmessage = (event) => {
-    messageQueue = messageQueue
-        .then(() => handleMessage(event))
-        .catch((error) => console.warn('Worker message failed:', error));
+self.onmessage = ({ data: message }) => {
+    messageQueue = messageQueue.then(async () => {
+        const { action, requestId, filename } = message;
+        let db: IDBDatabase | undefined;
+        try {
+            db = await openIndexedDB();
+            const result = await handleMessage(db, message);
+            self.postMessage({ requestId, action, filename, success: true, ...result });
+        } catch (error) {
+            self.postMessage({ requestId, action, filename, success: false,
+                error: error instanceof Error ? error.message : String(error) });
+        } finally {
+            db?.close();
+        }
+    });
 };
 
-const handleMessage = async (event: MessageEvent) => {
-    const { action, data, filename, selectedChannels: channels, canvasElementCount, columns, base, newBase, files } = event.data;
-
-    // Open IndexedDB
-    const db = await openIndexedDB();
-
-    const handlePostMessage = (message: any) => {
-        self.postMessage(message);
-    };
-
-    const handleError = (error: string) => {
-        handlePostMessage({ error });
-    };
-
+const handleMessage = async (db: IDBDatabase, message: MessageEvent['data']) => {
+    const { action, data, filename, selectedChannels, columns, base, newBase, files } = message;
     switch (action) {
-        case 'setCanvasCount':
-            canvasCount = event.data.canvasCount;
-            handlePostMessage({ success: true, message: 'Canvas count updated' });
-            break;
-
-        case 'setSelectedChannels':
-            if (Array.isArray(channels) && channels.every((ch) => typeof ch === 'number')) {
-                selectedChannels = channels;
-                handlePostMessage({ success: true, message: 'Selected channels updated' });
-            } else {
-                console.warn('Invalid selectedChannels received:', channels);
-                handlePostMessage({ success: false, message: 'Invalid selectedChannels format' });
-            }
-            break;
-
         case 'write':
-            try {
-                const success = await writeToIndexedDB(db, data, filename, columns);
-                handlePostMessage({ 
-                    action: 'writeComplete', 
-                    filename, 
-                    success 
-                });
-            } catch (error) {
-                handleError('Failed to write data to IndexedDB');
-            }
+            await writeToIndexedDB(db, data, filename, columns);
             break;
-
         case 'getFileCountFromIndexedDB':
-            try {
-                const filenames = await getFileCountFromIndexedDB(db);
-                handlePostMessage({ 
-                    action: 'getFileCountFromIndexedDB',
-                    allData: filenames 
-                });
-            } catch (error) {
-                handleError('Failed to retrieve data from IndexedDB');
-            }
-            break;
-
+            return { allData: await getFileCountFromIndexedDB(db) };
         case 'saveAsZip':
-            try {
-                const zipBlob = await saveAllDataAsZip(canvasElementCount || canvasCount, selectedChannels);
-                handlePostMessage({ 
-                    action: 'saveAsZip',
-                    blob: zipBlob 
-                });
-            } catch (error) {
-                handleError('Failed to create ZIP file');
-            }
-            break;
-
+            return { blob: await saveAllDataAsZip(db, selectedChannels) };
         case 'saveDataByFilename':
-            try {
-                const blob = await saveDataByFilename(filename, canvasCount, selectedChannels);
-                handlePostMessage({ 
-                    action: 'saveDataByFilename',
-                    blob, 
-                    filename 
-                });
-            } catch (error) {
-                handleError(error instanceof Error ? error.message : 'Unknown error');
-            }
-            break;
-
+            return { blob: await saveDataByFilename(db, filename, selectedChannels) };
         case 'deleteFile':
-            if (!filename) {
-                throw new Error('Filename is required for deleteFile action.');
-            }
+            if (!filename) throw new Error('Filename is required.');
             await deleteFilesByFilename(filename);
-            handlePostMessage({ 
-                success: true, 
-                action: 'deleteFile',
-                filename 
-            });
             break;
-
         case 'renameRecording':
-            try {
-                const renamed = await renameRecording(db, base, newBase, files);
-                handlePostMessage({ success: true, action: 'renameRecording', base, renamed });
-            } catch (error) {
-                handlePostMessage({
-                    success: false,
-                    action: 'renameRecording',
-                    base,
-                    error: error instanceof Error ? error.message : 'Failed to rename recording',
-                });
-            }
-            break;
-
+            return { renamed: await renameRecording(db, base, newBase, files) };
         case 'deleteAll':
             await deleteAllDataFromIndexedDB();
-            handlePostMessage({ 
-                success: true, 
-                action: 'deleteAll' 
-            });
             break;
-
         default:
-            handlePostMessage({ error: 'Invalid action' });
+            throw new Error('Invalid action');
     }
 };
 
@@ -168,7 +83,11 @@ const openIndexedDB = async (): Promise<IDBDatabase> => {
             }
         };
 
-        request.onsuccess = (event) => resolve((event.target as IDBOpenDBRequest).result);
+        request.onblocked = () => {
+            request.onsuccess = () => request.result.close();
+            reject(new Error('Close other tabs using the recording database and try again.'));
+        };
+        request.onsuccess = () => resolve(request.result);
         request.onerror = (event) => reject((event.target as IDBOpenDBRequest).error);
     });
 };
@@ -319,8 +238,7 @@ const writeToIndexedDB = async (
 
         return true;
     } catch (error) {
-        console.warn("Error writing to IndexedDB:", error);
-        return false;
+        throw error;
     }
 };
 
@@ -389,7 +307,7 @@ const readFileData = async (
 };
 
 // Function to convert data to CSV
-const convertToCSV = (data: any[], canvasCount: number, selectedChannels: number[], columns?: string[]): string => {
+const convertToCSV = (data: any[], selectedChannels: number[], columns?: string[]): string => {
     if (!Array.isArray(data) || data.length === 0) return "";
 
     // Files with their own columns (accelerometer) are stored row by row as
@@ -448,94 +366,29 @@ const recordingFolderName = (filename: string) =>
     filename.replace(/\.csv$/i, "").replace(/-Accel(?=(-\d+)?$)/, "");
 
 // Function to save all data as a ZIP file
-const saveAllDataAsZip = async (canvasCount: number, selectedChannels: number[]): Promise<Blob> => {
-    try {
-        const db = await openIndexedDB();
-
-        const allMetadata = await performIndexDBTransaction(
-            db,
-            "FileMetadata",
-            "readonly",
-            (store) => {
-                return new Promise<FileMetadata[]>((resolve, reject) => {
-                    const request = store.getAll();
-                    request.onsuccess = () => resolve(request.result);
-                    request.onerror = () => reject(request.error);
-                });
-            }
-        );
-
-        if (!allMetadata || allMetadata.length === 0) {
-            throw new Error("No data available to download.");
-        }
-
-        const zip = new JSZip();
-
-        for (const metadata of allMetadata) {
-            try {
-                const content = await readFileData(db, metadata.filename);
-                const csvData = convertToCSV(content, canvasCount, selectedChannels, metadata.columns);
-                // One folder per recording: "X.csv" and its "X-Accel.csv" share folder "X".
-                zip.folder(recordingFolderName(metadata.filename))!.file(metadata.filename, csvData);
-            } catch (error) {
-                console.warn(`Error processing record ${metadata.filename}:`, error);
-            }
-        }
-
-        const content = await zip.generateAsync({ type: "blob" });
-        return content;
-    } catch (error) {
-        console.warn("Error creating ZIP file:", error);
-        throw error;
+const saveAllDataAsZip = async (db: IDBDatabase, selectedChannels: number[]): Promise<Blob> => {
+    const files = await getFileCountFromIndexedDB(db);
+    if (!files.length) throw new Error("No data available to download.");
+    const zip = new JSZip();
+    for (const filename of files) {
+        // Never report a successful archive if a file could not be read.
+        const csv = await readCSV(db, filename, selectedChannels);
+        zip.folder(recordingFolderName(filename))!.file(filename, csv);
     }
+    return zip.generateAsync({ type: "blob" });
 };
 
-// Function to save data by filename
-const saveDataByFilename = async (
-    filename: string,
-    canvasCount: number,
-    selectedChannels: number[]
-): Promise<Blob> => {
-    try {
-        const db = await openIndexedDB();
+const readCSV = async (db: IDBDatabase, filename: string, selectedChannels: number[]) => {
+    const metadata = await getFileMetadata(db, filename);
+    if (!metadata.totalRecords) throw new Error(`No data found for '${filename}'.`);
+    const content = await readFileData(db, filename);
+    if (content.length !== metadata.totalRecords) throw new Error(`Incomplete data for '${filename}'.`);
+    return convertToCSV(content, selectedChannels, metadata.columns);
+};
 
-        // Check if file exists
-        const metadata = await performIndexDBTransaction(
-            db,
-            "FileMetadata",
-            "readonly",
-            (store) => {
-                return new Promise<FileMetadata | undefined>((resolve, reject) => {
-                    const request = store.get(filename);
-                    request.onsuccess = () => resolve(request.result);
-                    request.onerror = () => reject(request.error);
-                });
-            }
-        );
-
-        if (!metadata) {
-            throw new Error("No data found for the given filename.");
-        }
-
-        // Read all data for this file
-        const content = await readFileData(db, filename);
-
-        if (!Array.isArray(content)) {
-            throw new Error("Invalid data format.");
-        }
-
-        try {
-            const csvData = convertToCSV(content, canvasCount, selectedChannels, metadata.columns);
-            const blob = new Blob([csvData], { type: "text/csv;charset=utf-8" });
-            return blob;
-        } catch (conversionError) {
-            console.warn("Error converting data to CSV:", conversionError);
-            throw new Error("Failed to convert data to CSV format.");
-        }
-    } catch (error) {
-        console.warn("Error during file download:", error);
-        throw new Error("Error occurred during file download.");
-    }
+const saveDataByFilename = async (db: IDBDatabase, filename: string, selectedChannels: number[]) => {
+    const csv = await readCSV(db, filename, selectedChannels);
+    return new Blob([csv], { type: "text/csv;charset=utf-8" });
 };
 
 // Rename the files of one recording ("<base>.csv", "<base>-Accel.csv", ...)
