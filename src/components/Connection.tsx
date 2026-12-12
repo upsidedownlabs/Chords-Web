@@ -139,6 +139,10 @@ const Connection: React.FC<ConnectionProps> = ({
     const [RepForgeDeviceConnected, setRepForgeDeviceConnected] = useState<boolean>(false); // Track if RepForge view is active
     const [ECGDeviceConnected, setECGDeviceConnected] = useState<boolean>(false); // Track if ECG view is active
     const [isViewMenuOpen, setIsViewMenuOpen] = useState<boolean>(false); // App switcher popover
+    // NPG Lite Band (the device with an accelerometer): EMG only, so no FFT/ECG
+    // views and only the muscle filter.
+    const [isBand, setIsBand] = useState<boolean>(false);
+    const muscleFilterOnly = RepForgeDeviceConnected || isBand;
     const currentView: ViewId = FFTDeviceConnected ? 'fft' : RepForgeDeviceConnected ? 'repforge' : ECGDeviceConnected ? 'ecg' : 'chords';
     const isDeviceConnectedRef = useRef<boolean>(false); // Ref to track if the device is connected
     const isRecordingRef = useRef<boolean>(false); // Ref to track if the device is recording
@@ -1246,7 +1250,7 @@ const Connection: React.FC<ConnectionProps> = ({
             channelData.push(
                 notchFiltersRef.current[channel].process(
                     EXGFiltersRef.current[channel].process(
-                        onehighRef.current[channel].process(sample),
+                        onehighRef.current[channel].process(sample, appliedHPFiltersRef.current[channel] || 0),
                         appliedEXGFiltersRef.current[channel] || 0
                     ),
                     appliedFiltersRef.current[channel] || 0
@@ -1461,6 +1465,7 @@ const Connection: React.FC<ConnectionProps> = ({
             samplingrateref.current = 500;
             measuredRateRef.current = 0;
             Accel?.(hasAccel);
+            setIsBand(hasAccel);
 
             // Clear any existing interval
             if (disconnectIntervalRef.current) {
@@ -1533,6 +1538,7 @@ const Connection: React.FC<ConnectionProps> = ({
             // Reset battery and accelerometer state
             setBatteryLevel(null);
             Accel?.(false);
+            setIsBand(false);
             // Reset device configuration
             deviceConfigRef.current = defaultConfig;
             maxCanvasElementCountRef.current = 1;
@@ -1613,6 +1619,8 @@ const Connection: React.FC<ConnectionProps> = ({
     const appliedEXGFiltersRef = React.useRef<{ [key: number]: number }>({});
     const [, forceUpdate] = React.useReducer((x) => x + 1, 0);
     const [, forceEXGUpdate] = React.useReducer((x) => x + 1, 0);
+    const appliedHPFiltersRef = React.useRef<{ [key: number]: number }>({});
+    const [, forceHPFUpdate] = React.useReducer((x) => x + 1, 0);
 
     const removeEXGFilter = (channelIndex: number) => {
         delete appliedEXGFiltersRef.current[channelIndex]; // Remove the filter for the channel
@@ -1643,6 +1651,40 @@ const Connection: React.FC<ConnectionProps> = ({
         forceEXGUpdate(); // Trigger re-render
 
     };
+    // Band: start with the muscle filter on every channel when it connects.
+    useEffect(() => {
+        if (!isBand) return;
+        for (let i = 0; i < maxCanvasElementCountRef.current; i++) appliedEXGFiltersRef.current[i] = 4;
+    }, [isBand]);
+
+    const removeHPFilter = (channelIndex: number) => {
+        delete appliedHPFiltersRef.current[channelIndex]; // Remove the filter for the channel
+        forceHPFUpdate(); // Trigger re-render
+    };
+    // Function to turn the high-pass filter on for a channel
+    const handleHPFSelection = (channelIndex: number, value: number) => {
+        appliedHPFiltersRef.current[channelIndex] = value; // Update the filter for the channel
+        forceHPFUpdate(); // Trigger re-render
+    };
+    // Function to set the high-pass filter for all channels
+    const applyHPFToAllChannels = (channels: number[], value: number) => {
+        channels.forEach((channelIndex) => {
+            appliedHPFiltersRef.current[channelIndex] = value; // Set the filter for the channel
+        });
+        forceHPFUpdate(); // Trigger re-render
+    };
+    // Function to remove the high-pass filter for all channels
+    const removeHPFFromAllChannels = (channels: number[]) => {
+        channels.forEach((channelIndex) => {
+            delete appliedHPFiltersRef.current[channelIndex]; // Remove the filter for the channel
+        });
+        forceHPFUpdate(); // Trigger re-render
+    };
+    // High-pass filter is on for every channel by default when a device connects.
+    useEffect(() => {
+        if (!isDeviceConnected) return;
+        for (let i = 0; i < maxCanvasElementCountRef.current; i++) appliedHPFiltersRef.current[i] = 1;
+    }, [isDeviceConnected]);
     const removeNotchFilter = (channelIndex: number) => {
         delete appliedFiltersRef.current[channelIndex]; // Remove the filter for the channel
         forceUpdate(); // Trigger re-render
@@ -1743,7 +1785,7 @@ const Connection: React.FC<ConnectionProps> = ({
                                 channelData.push(
                                     notchFilters[channel].process(
                                         EXGFilters[channel].process(
-                                            pointoneFilter[channel].process(value),
+                                            pointoneFilter[channel].process(value, appliedHPFiltersRef.current[channel] || 0),
                                             appliedEXGFiltersRef.current[channel]
                                         ),
                                         appliedFiltersRef.current[channel]
@@ -1906,8 +1948,17 @@ const Connection: React.FC<ConnectionProps> = ({
         // filter chosen in one view doesn't silently keep applying in another.
         appliedFiltersRef.current = {};
         appliedEXGFiltersRef.current = {};
+        appliedHPFiltersRef.current = {};
         forceUpdate();
         forceEXGUpdate();
+
+        // High-pass filter stays on by default in every view.
+        applyHPFToAllChannels(Array.from({ length: maxCanvasElementCountRef.current }, (_, i) => i), 1);
+
+        if (isBand) {
+            // Band keeps its muscle filter preset in every view.
+            applyEXGFilterToAllChannels(Array.from({ length: maxCanvasElementCountRef.current }, (_, i) => i), 4);
+        }
 
         if (view === 'fft') {
             setSelectedChannel(1);
@@ -2208,7 +2259,7 @@ const Connection: React.FC<ConnectionProps> = ({
                             </PopoverTrigger>
                             <PopoverContent className="w-72 p-1.5 mb-2">
                                 <div className="flex flex-col gap-0.5">
-                                    {VIEWS.map((view) => {
+                                    {VIEWS.filter((view) => !isBand || (view.id !== 'fft' && view.id !== 'ecg')).map((view) => {
                                         const Icon = view.icon;
                                         const isActive = view.id === currentView;
                                         return (
@@ -2431,7 +2482,7 @@ const Connection: React.FC<ConnectionProps> = ({
                                                 variant="outline"
                                                 size="sm"
                                                 onClick={() => applyEXGFilterToAllChannels(Array.from({ length: maxCanvasElementCountRef.current }, (_, i) => i), 4)}
-                                                className={`flex items-center justify-center px-3 py-2 select-none border-0 ${RepForgeDeviceConnected ? "rounded-xl rounded-l-none" : "rounded-none"}
+                                                className={`flex items-center justify-center px-3 py-2 select-none border-0 ${muscleFilterOnly ? "rounded-xl rounded-l-none" : "rounded-none"}
                         ${Object.keys(appliedEXGFiltersRef.current).length === maxCanvasElementCountRef.current && Object.values(appliedEXGFiltersRef.current).every((value) => value === 4)
                                                         ? "bg-green-700 hover:bg-white-500 text-white hover:text-white" // Disabled background
                                                         : "bg-white-500" // Active background
@@ -2439,8 +2490,8 @@ const Connection: React.FC<ConnectionProps> = ({
                                             >
                                                 <BicepsFlexed size={17} />
                                             </Button>
-                                            {/* Rep-Forge only offers the muscle (EMG) filter */}
-                                            {!RepForgeDeviceConnected && (
+                                            {/* Rep-Forge and the band only offer the muscle (EMG) filter */}
+                                            {!muscleFilterOnly && (
                                                 <>
                                                     <Button
                                                         variant="outline"
@@ -2519,6 +2570,32 @@ const Connection: React.FC<ConnectionProps> = ({
                                                 60Hz
                                             </Button>
                                         </div>
+                                        <div className="flex border border-input rounded-xl items-center mx-0 px-0">
+                                            <Button
+                                                variant="outline"
+                                                size="sm"
+                                                onClick={() => removeHPFFromAllChannels(Array.from({ length: maxCanvasElementCountRef.current }, (_, i) => i))}
+                                                className={`rounded-xl rounded-r-none border-0
+                                          ${Object.keys(appliedHPFiltersRef.current).length === 0
+                                                        ? "bg-red-700 hover:bg-white-500 hover:text-white text-white" // Disabled background
+                                                        : "bg-white-500" // Active background
+                                                    }`}
+                                            >
+                                                <CircleOff size={17} />
+                                            </Button>
+                                            <Button
+                                                variant="outline"
+                                                size="sm"
+                                                onClick={() => applyHPFToAllChannels(Array.from({ length: maxCanvasElementCountRef.current }, (_, i) => i), 1)}
+                                                className={`rounded-xl rounded-l-none border-0 whitespace-nowrap
+                                          ${Object.keys(appliedHPFiltersRef.current).length === maxCanvasElementCountRef.current && Object.values(appliedHPFiltersRef.current).every((value) => value === 1)
+                                                        ? "bg-green-700 hover:bg-white-500 text-white hover:text-white" // Disabled background
+                                                        : "bg-white-500" // Active background
+                                                    }`}
+                                            >
+                                                HPF
+                                            </Button>
+                                        </div>
                                     </div>
                                 </div>
                                 <div className="flex flex-col space-y-2">
@@ -2545,7 +2622,7 @@ const Connection: React.FC<ConnectionProps> = ({
                                                         variant="outline"
                                                         size="sm"
                                                         onClick={() => handleFrequencySelectionEXG(index, 4)}
-                                                        className={`flex items-center justify-center px-3 py-2 select-none border-0 ${RepForgeDeviceConnected ? "rounded-xl rounded-l-none" : "rounded-none"}
+                                                        className={`flex items-center justify-center px-3 py-2 select-none border-0 ${muscleFilterOnly ? "rounded-xl rounded-l-none" : "rounded-none"}
                                                         ${appliedEXGFiltersRef.current[index] === 4
                                                                 ? "bg-green-700 hover:bg-white-500 text-white hover:text-white" // Disabled background
                                                                 : "bg-white-500" // Active background
@@ -2553,8 +2630,8 @@ const Connection: React.FC<ConnectionProps> = ({
                                                     >
                                                         <BicepsFlexed size={17} />
                                                     </Button>
-                                                    {/* Rep-Forge only offers the muscle (EMG) filter */}
-                                                    {!RepForgeDeviceConnected && (
+                                                    {/* Rep-Forge and the band only offer the muscle (EMG) filter */}
+                                                    {!muscleFilterOnly && (
                                                         <>
                                                             <Button
                                                                 variant="outline"
@@ -2632,6 +2709,32 @@ const Connection: React.FC<ConnectionProps> = ({
                                                         }
                                                     >
                                                         60Hz
+                                                    </Button>
+                                                </div>
+                                                <div className="flex border border-input rounded-xl items-center mx-0 px-0">
+                                                    <Button
+                                                        variant="outline"
+                                                        size="sm"
+                                                        onClick={() => removeHPFilter(index)}
+                                                        className={`rounded-xl rounded-r-none border-0
+                                                        ${appliedHPFiltersRef.current[index] === undefined
+                                                                ? "bg-red-700 hover:bg-white-500 hover:text-white text-white" // Disabled background
+                                                                : "bg-white-500" // Active background
+                                                            }`}
+                                                    >
+                                                        <CircleOff size={17} />
+                                                    </Button>
+                                                    <Button
+                                                        variant="outline"
+                                                        size="sm"
+                                                        onClick={() => handleHPFSelection(index, 1)}
+                                                        className={`rounded-xl rounded-l-none border-0 whitespace-nowrap
+                                                        ${appliedHPFiltersRef.current[index] === 1
+                                                                ? "bg-green-700 hover:bg-white-500 text-white hover:text-white" // Disabled background
+                                                                : "bg-white-500" // Active background
+                                                            }`}
+                                                    >
+                                                        HPF
                                                     </Button>
                                                 </div>
                                             </div>
@@ -2726,6 +2829,32 @@ const Connection: React.FC<ConnectionProps> = ({
                                                 60Hz
                                             </Button>
                                         </div>
+                                        <div className="flex border border-input rounded-xl items-center mx-0 px-0">
+                                            <Button
+                                                variant="outline"
+                                                size="sm"
+                                                onClick={() => removeHPFFromAllChannels(Array.from({ length: maxCanvasElementCountRef.current }, (_, i) => i))}
+                                                className={`rounded-xl rounded-r-none border-0
+                                          ${Object.keys(appliedHPFiltersRef.current).length === 0
+                                                        ? "bg-red-700 hover:bg-white-500 hover:text-white text-white" // Disabled background
+                                                        : "bg-white-500" // Active background
+                                                    }`}
+                                            >
+                                                <CircleOff size={17} />
+                                            </Button>
+                                            <Button
+                                                variant="outline"
+                                                size="sm"
+                                                onClick={() => applyHPFToAllChannels(Array.from({ length: maxCanvasElementCountRef.current }, (_, i) => i), 1)}
+                                                className={`rounded-xl rounded-l-none border-0 whitespace-nowrap
+                                          ${Object.keys(appliedHPFiltersRef.current).length === maxCanvasElementCountRef.current && Object.values(appliedHPFiltersRef.current).every((value) => value === 1)
+                                                        ? "bg-green-700 hover:bg-white-500 text-white hover:text-white" // Disabled background
+                                                        : "bg-white-500" // Active background
+                                                    }`}
+                                            >
+                                                HPF
+                                            </Button>
+                                        </div>
                                     </div>
                                 </div>
                                 <div className="flex flex-col space-y-2">
@@ -2801,6 +2930,32 @@ const Connection: React.FC<ConnectionProps> = ({
                                                         }
                                                     >
                                                         60Hz
+                                                    </Button>
+                                                </div>
+                                                <div className="flex border border-input rounded-xl items-center mx-0 px-0">
+                                                    <Button
+                                                        variant="outline"
+                                                        size="sm"
+                                                        onClick={() => removeHPFilter(index)}
+                                                        className={`rounded-xl rounded-r-none border-0
+                                                        ${appliedHPFiltersRef.current[index] === undefined
+                                                                ? "bg-red-700 hover:bg-white-500 hover:text-white text-white" // Disabled background
+                                                                : "bg-white-500" // Active background
+                                                            }`}
+                                                    >
+                                                        <CircleOff size={17} />
+                                                    </Button>
+                                                    <Button
+                                                        variant="outline"
+                                                        size="sm"
+                                                        onClick={() => handleHPFSelection(index, 1)}
+                                                        className={`rounded-xl rounded-l-none border-0 whitespace-nowrap
+                                                        ${appliedHPFiltersRef.current[index] === 1
+                                                                ? "bg-green-700 hover:bg-white-500 text-white hover:text-white" // Disabled background
+                                                                : "bg-white-500" // Active background
+                                                            }`}
+                                                    >
+                                                        HPF
                                                     </Button>
                                                 </div>
                                             </div>

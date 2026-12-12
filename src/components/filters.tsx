@@ -33,7 +33,8 @@ export class HighPassFilter {
     }
 
     // Process the input sample through the appropriate high-pass filter
-    process(input: number): number {
+    process(input: number, type: number): number {
+        if (!type) return input;
         let output = input;
 
         switch (this.currentSamplingRate) {
