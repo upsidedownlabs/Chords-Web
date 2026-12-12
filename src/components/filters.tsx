@@ -40,7 +40,7 @@ export class HighPassFilter {
         switch (this.currentSamplingRate) {
             case 250:
                 // High-Pass Butterworth IIR digital filter for 250Hz
-                // Sampling rate: 250.0 Hz, frequency: 1.0 Hz.
+                // Sampling rate: 250.0 Hz, frequency: 0.1 Hz.
                 {
                     this.x1 = output - (-1.99644570 * this.z1) - (0.99645200 * this.z2);
                     output = (0.99822443 * this.x1) + (-1.99644885 * this.z1) + (0.99822443 * this.z2);
@@ -51,7 +51,7 @@ export class HighPassFilter {
 
             case 500:
                 // High-Pass Butterworth IIR digital filter for 500Hz
-                // Sampling rate: 500.0 Hz, frequency: 1.0 Hz.
+                // Sampling rate: 500.0 Hz, frequency: 0.1 Hz.
                 {
                     this.x1 = output - (-1.99822285 * this.z1) - (0.99822443 * this.z2);
                     output = (0.99911182 * this.x1) + (-1.99822364 * this.z1) + (0.99911182 * this.z2);

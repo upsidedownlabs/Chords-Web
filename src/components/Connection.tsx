@@ -2586,6 +2586,7 @@ const Connection: React.FC<ConnectionProps> = ({
                                             <Button
                                                 variant="outline"
                                                 size="sm"
+                                                title="High-pass filter 0.1 Hz"
                                                 onClick={() => applyHPFToAllChannels(Array.from({ length: maxCanvasElementCountRef.current }, (_, i) => i), 1)}
                                                 className={`rounded-xl rounded-l-none border-0 whitespace-nowrap
                                           ${Object.keys(appliedHPFiltersRef.current).length === maxCanvasElementCountRef.current && Object.values(appliedHPFiltersRef.current).every((value) => value === 1)
@@ -2727,6 +2728,7 @@ const Connection: React.FC<ConnectionProps> = ({
                                                     <Button
                                                         variant="outline"
                                                         size="sm"
+                                                        title="High-pass filter 0.1 Hz"
                                                         onClick={() => handleHPFSelection(index, 1)}
                                                         className={`rounded-xl rounded-l-none border-0 whitespace-nowrap
                                                         ${appliedHPFiltersRef.current[index] === 1
@@ -2845,6 +2847,7 @@ const Connection: React.FC<ConnectionProps> = ({
                                             <Button
                                                 variant="outline"
                                                 size="sm"
+                                                title="High-pass filter 0.1 Hz"
                                                 onClick={() => applyHPFToAllChannels(Array.from({ length: maxCanvasElementCountRef.current }, (_, i) => i), 1)}
                                                 className={`rounded-xl rounded-l-none border-0 whitespace-nowrap
                                           ${Object.keys(appliedHPFiltersRef.current).length === maxCanvasElementCountRef.current && Object.values(appliedHPFiltersRef.current).every((value) => value === 1)
@@ -2948,6 +2951,7 @@ const Connection: React.FC<ConnectionProps> = ({
                                                     <Button
                                                         variant="outline"
                                                         size="sm"
+                                                        title="High-pass filter 0.1 Hz"
                                                         onClick={() => handleHPFSelection(index, 1)}
                                                         className={`rounded-xl rounded-l-none border-0 whitespace-nowrap
                                                         ${appliedHPFiltersRef.current[index] === 1
