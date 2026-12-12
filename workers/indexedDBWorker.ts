@@ -36,12 +36,18 @@ const handleMessage = async (db: IDBDatabase, message: MessageEvent['data']) => 
             return { blob: await saveDataByFilename(db, filename, selectedChannels) };
         case 'deleteFile':
             if (!filename) throw new Error('Filename is required.');
-            await deleteFilesByFilename(filename);
+            await mutateRecording(db, async (files, chunks) => {
+                files.delete(filename);
+                chunks.delete(IDBKeyRange.bound([filename, 0], [filename, Infinity]));
+            });
             break;
         case 'renameRecording':
             return { renamed: await renameRecording(db, base, newBase, files) };
         case 'deleteAll':
-            await deleteAllDataFromIndexedDB();
+            await mutateRecording(db, async (files, chunks) => {
+                files.clear();
+                chunks.clear();
+            });
             break;
         default:
             throw new Error('Invalid action');
@@ -133,114 +139,58 @@ const getFileMetadata = async (db: IDBDatabase, filename: string): Promise<FileM
     });
 };
 
-// Function to update file metadata
-const updateFileMetadata = async (db: IDBDatabase, metadata: FileMetadata): Promise<void> => {
-    return performIndexDBTransaction(db, "FileMetadata", "readwrite", (store) => {
-        return new Promise<void>((resolve, reject) => {
-            const request = store.put(metadata);
-            request.onsuccess = () => resolve();
-            request.onerror = () => reject(request.error);
-        });
+const resultOf = <T>(request: IDBRequest<T>) => new Promise<T>((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+});
+
+// Request success is provisional. Keep metadata and chunks in one transaction
+// and acknowledge the operation only after IndexedDB commits both stores.
+const mutateRecording = async <T>(db: IDBDatabase,
+    operation: (files: IDBObjectStore, chunks: IDBObjectStore) => Promise<T>
+): Promise<T> => {
+    const tx = db.transaction(['FileMetadata', 'DataChunks'], 'readwrite');
+    const committed = new Promise<void>((resolve, reject) => {
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error ?? new Error('Recording transaction aborted.'));
     });
-};
-
-// Function to write data to IndexedDB (optimized with chunking)
-const writeToIndexedDB = async (
-    db: IDBDatabase,
-    data: number[][],
-    filename: string,
-    columns?: string[]
-): Promise<boolean> => {
     try {
-        // Get or create metadata
-        const metadata = await getFileMetadata(db, filename);
-        if (columns && !metadata.columns) metadata.columns = columns;
-
-        // Calculate which chunks we need to write
-        const startIndex = metadata.totalRecords;
-        const endIndex = startIndex + data.length;
-        const startChunk = Math.floor(startIndex / CHUNK_SIZE);
-        const endChunk = Math.floor((endIndex - 1) / CHUNK_SIZE);
-
-        // Process each chunk
-        for (let chunkIndex = startChunk; chunkIndex <= endChunk; chunkIndex++) {
-            const chunkStart = chunkIndex * CHUNK_SIZE;
-            const chunkEnd = chunkStart + CHUNK_SIZE;
-
-            // Calculate what portion of data goes into this chunk
-            const dataStart = Math.max(0, chunkStart - startIndex);
-            const dataEnd = Math.min(data.length, chunkEnd - startIndex);
-
-            if (dataStart >= dataEnd) continue;
-
-            const chunkData = data.slice(dataStart, dataEnd);
-
-            // Get existing chunk or create new
-            const existingChunk = await performIndexDBTransaction(
-                db,
-                "DataChunks",
-                "readwrite",
-                (store) => {
-                    return new Promise<any>((resolve, reject) => {
-                        const key = [filename, chunkIndex];
-                        const request = store.get(key);
-                        request.onsuccess = () => resolve(request.result);
-                        request.onerror = () => reject(request.error);
-                    });
-                }
-            );
-
-            if (existingChunk) {
-                // Append to existing chunk
-                existingChunk.data.push(...chunkData);
-
-                await performIndexDBTransaction(
-                    db,
-                    "DataChunks",
-                    "readwrite",
-                    (store) => {
-                        return new Promise<void>((resolve, reject) => {
-                            const request = store.put(existingChunk);
-                            request.onsuccess = () => resolve();
-                            request.onerror = () => reject(request.error);
-                        });
-                    }
-                );
-            } else {
-                // Create new chunk
-                const newChunk = {
-                    filename,
-                    chunkIndex,
-                    data: chunkData
-                };
-
-                await performIndexDBTransaction(
-                    db,
-                    "DataChunks",
-                    "readwrite",
-                    (store) => {
-                        return new Promise<void>((resolve, reject) => {
-                            const request = store.put(newChunk);
-                            request.onsuccess = () => resolve();
-                            request.onerror = () => reject(request.error);
-                        });
-                    }
-                );
-            }
-        }
-
-        // Update metadata
-        metadata.totalRecords += data.length;
-        metadata.totalChunks = Math.ceil(metadata.totalRecords / CHUNK_SIZE);
-        metadata.lastUpdated = new Date();
-
-        await updateFileMetadata(db, metadata);
-
-        return true;
+        const result = await operation(tx.objectStore('FileMetadata'), tx.objectStore('DataChunks'));
+        await committed;
+        return result;
     } catch (error) {
+        try { tx.abort(); } catch { /* Already aborted by IndexedDB. */ }
+        await committed.catch(() => {});
         throw error;
     }
 };
+
+const writeToIndexedDB = (db: IDBDatabase, data: number[][], filename: string, columns?: string[]) =>
+    mutateRecording(db, async (files, chunks) => {
+        const metadata: FileMetadata = await resultOf(files.get(filename)) ?? {
+            filename, totalChunks: 0, totalRecords: 0, created: new Date(), columns,
+        };
+        let offset = 0;
+        while (offset < data.length) {
+            const chunkIndex = Math.floor(metadata.totalRecords / CHUNK_SIZE);
+            const used = metadata.totalRecords % CHUNK_SIZE;
+            const count = Math.min(CHUNK_SIZE - used, data.length - offset);
+            const rows = data.slice(offset, offset + count);
+            if (used) {
+                const chunk = await resultOf(chunks.get([filename, chunkIndex]));
+                if (chunk?.data?.length !== used) throw new Error(`Inconsistent chunk for '${filename}'.`);
+                chunk.data.push(...rows);
+                chunks.put(chunk);
+            } else {
+                chunks.add({ filename, chunkIndex, data: rows });
+            }
+            offset += count;
+            metadata.totalRecords += count;
+        }
+        metadata.totalChunks = Math.ceil(metadata.totalRecords / CHUNK_SIZE);
+        metadata.lastUpdated = new Date();
+        files.put(metadata);
+    });
 
 // Function to read all data for a file
 // Helper: merge two data arrays
@@ -405,65 +355,38 @@ const renameRecording = async (
     if (!base || !newBase || !Array.isArray(files)) throw new Error('The old and the new recording name are required.');
     if (base === newBase) return files;
 
-    const getMetadata = (name: string) =>
-        performIndexDBTransaction(db, "FileMetadata", "readonly", (store) =>
-            new Promise<FileMetadata | undefined>((resolve, reject) => {
-                const request = store.get(name);
-                request.onsuccess = () => resolve(request.result);
-                request.onerror = () => reject(request.error);
-            })
-        );
-
-    const existing: { filename: string; suffix: string; metadata: FileMetadata }[] = [];
-    for (const filename of files) {
-        if (!filename.startsWith(base)) throw new Error(`'${filename}' is not part of recording '${base}'.`);
-        const metadata = await getMetadata(filename);
-        if (metadata) existing.push({ filename, suffix: filename.slice(base.length), metadata });
-    }
-    if (existing.length === 0) throw new Error(`No recording named '${base}'.`);
-
-    // One stem for the whole recording, free for every file.
-    let stem = newBase;
-    for (let n = 1; ; n++) {
-        let taken = false;
-        for (const { suffix } of existing) {
-            if (await getMetadata(`${stem}${suffix}`)) { taken = true; break; }
+    return mutateRecording(db, async (metadata, chunks) => {
+        const existing = new Map<string, FileMetadata>();
+        for (const filename of files) {
+            if (!filename.startsWith(base)) throw new Error(`Invalid file for '${base}'.`);
+            const file = await resultOf(metadata.get(filename));
+            if (file) existing.set(filename, file);
         }
-        if (!taken) break;
-        stem = `${newBase}-${n}`;
-    }
+        if (!existing.size) throw new Error(`No recording named '${base}'.`);
 
-    const renamed = new Map<string, string>();
-    for (const { filename, suffix, metadata } of existing) {
-        const target = `${stem}${suffix}`;
-        await moveFile(db, filename, target, metadata);
-        renamed.set(filename, target);
-    }
-    return files.map((f) => renamed.get(f) ?? f);
-};
-
-// Copy a file's metadata and chunks under a new name, then delete the old ones.
-const moveFile = (db: IDBDatabase, filename: string, target: string, metadata: FileMetadata) =>
-    new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(["FileMetadata", "DataChunks"], "readwrite");
-        const chunks = tx.objectStore("DataChunks");
-        const request = chunks.index("byFilename").openCursor(IDBKeyRange.only(filename));
-        request.onsuccess = () => {
-            const cursor = request.result;
-            if (cursor) {
-                chunks.put({ ...cursor.value, filename: target });
+        // Reserve both names even if just one stream received samples.
+        let stem = newBase;
+        for (let n = 1; await resultOf(metadata.getKey(`${stem}.csv`)) ||
+            await resultOf(metadata.getKey(`${stem}-Accel.csv`)); n++) {
+            stem = `${newBase}-${n}`;
+        }
+        const target = (filename: string) => stem + filename.slice(base.length);
+        for (const [filename, file] of existing) {
+            const renamed = target(filename);
+            metadata.put({ ...file, filename: renamed });
+            metadata.delete(filename);
+            const request = chunks.index('byFilename').openCursor(IDBKeyRange.only(filename));
+            request.onsuccess = () => {
+                const cursor = request.result;
+                if (!cursor) return;
+                chunks.add({ ...cursor.value, filename: renamed });
                 cursor.delete();
                 cursor.continue();
-            }
-        };
-        request.onerror = () => reject(request.error);
-        const metaStore = tx.objectStore("FileMetadata");
-        metaStore.put({ ...metadata, filename: target });
-        metaStore.delete(filename);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error);
-        tx.onabort = () => reject(tx.error);
+            };
+        }
+        return files.map(filename => existing.has(filename) ? target(filename) : filename);
     });
+};
 
 // Function to get file count from IndexedDB
 const getFileCountFromIndexedDB = async (db: IDBDatabase): Promise<string[]> => {
@@ -488,104 +411,5 @@ const getFileCountFromIndexedDB = async (db: IDBDatabase): Promise<string[]> => 
                 reject(error);
             };
         });
-    });
-};
-
-const deleteFilesByFilename = async (filename: string) => {
-    const dbRequest = indexedDB.open("ChordsRecordings", 3);
-
-    return new Promise<void>((resolve, reject) => {
-        dbRequest.onsuccess = async (event) => {
-            const db = (event.target as IDBOpenDBRequest).result;
-
-            try {
-                // Delete metadata
-                await performIndexDBTransaction(db, "FileMetadata", "readwrite", (store) => {
-                    return new Promise<void>((resolveMeta, rejectMeta) => {
-                        const request = store.delete(filename);
-                        request.onsuccess = () => resolveMeta();
-                        request.onerror = () => rejectMeta(request.error);
-                    });
-                });
-
-                // Delete all chunks for this file
-                await performIndexDBTransaction(db, "DataChunks", "readwrite", (store) => {
-                    return new Promise<void>((resolveChunks, rejectChunks) => {
-                        const index = store.index("byFilename");
-                        const cursorRequest = index.openCursor(IDBKeyRange.only(filename));
-
-                        cursorRequest.onsuccess = (cursorEvent) => {
-                            const cursor = (cursorEvent.target as IDBRequest<IDBCursorWithValue>).result;
-                            if (cursor) {
-                                cursor.delete();
-                                cursor.continue();
-                            } else {
-                                resolveChunks();
-                            }
-                        };
-
-                        cursorRequest.onerror = () => rejectChunks(new Error("Error deleting chunks."));
-                    });
-                });
-
-                resolve();
-            } catch (error) {
-                reject(error);
-            }
-        };
-
-        dbRequest.onerror = () => reject(new Error("Failed to open IndexedDB database."));
-    });
-};
-
-const deleteAllDataFromIndexedDB = async () => {
-    const dbRequest = indexedDB.open("ChordsRecordings", 3);
-
-    return new Promise<void>((resolve, reject) => {
-        dbRequest.onsuccess = async (event) => {
-            const db = (event.target as IDBOpenDBRequest).result;
-
-            try {
-                // Clear metadata
-                await performIndexDBTransaction(db, "FileMetadata", "readwrite", (store) => {
-                    return new Promise<void>((resolveMeta, rejectMeta) => {
-                        const request = store.clear();
-                        request.onsuccess = () => resolveMeta();
-                        request.onerror = () => rejectMeta(request.error);
-                    });
-                });
-
-                // Clear data chunks
-                await performIndexDBTransaction(db, "DataChunks", "readwrite", (store) => {
-                    return new Promise<void>((resolveChunks, rejectChunks) => {
-                        const request = store.clear();
-                        request.onsuccess = () => resolveChunks();
-                        request.onerror = () => rejectChunks(request.error);
-                    });
-                });
-
-                resolve();
-            } catch (error) {
-                reject(error);
-            }
-        };
-
-        dbRequest.onerror = () => reject(new Error("Failed to open IndexedDB."));
-        dbRequest.onupgradeneeded = (event) => {
-            const db = (event.target as IDBOpenDBRequest).result;
-
-            // Create stores if they don't exist
-            if (!db.objectStoreNames.contains("FileMetadata")) {
-                const metadataStore = db.createObjectStore("FileMetadata", { keyPath: "filename" });
-                metadataStore.createIndex("filename", "filename", { unique: true });
-            }
-
-            if (!db.objectStoreNames.contains("DataChunks")) {
-                const chunksStore = db.createObjectStore("DataChunks", {
-                    keyPath: ["filename", "chunkIndex"]
-                });
-                chunksStore.createIndex("byFilename", "filename", { unique: false });
-            }
-        };
     });
 };

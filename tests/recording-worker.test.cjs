@@ -26,6 +26,47 @@ function worker() {
     });
 }
 
+// A request can succeed before the transaction aborts (e.g. storage quota).
+function abortMetadataWrite(filename) {
+    const prototype = idb.IDBObjectStore.prototype;
+    const put = prototype.put;
+    prototype.put = function (value, ...args) {
+        const request = put.call(this, value, ...args);
+        if (this.name === 'FileMetadata' && value.filename === filename) {
+            request.addEventListener('success', () => this.transaction.abort());
+        }
+        return request;
+    };
+    return () => { prototype.put = put; };
+}
+
+integration('aborted append rolls back rows, reports failure and permits a later write', async () => {
+    const send = worker();
+    const filename = 'A.csv';
+    await send('write', { filename, data: [[1, 1]] });
+    const restore = abortMetadataWrite(filename);
+    try {
+        const failed = await send('write', { filename, data: [[2, 2]] });
+        assert.equal(failed.success, false);
+        assert.ok(failed.error);
+    } finally { restore(); }
+    await send('write', { filename, data: [[3, 3]] });
+    const file = await send('saveDataByFilename', { filename, selectedChannels: [1] });
+    assert.equal(await file.blob.text(), 'Counter,Channel1\n1,1\n3,3');
+});
+
+integration('aborting the second file of a rename keeps the original pair together', async () => {
+    const send = worker();
+    const files = ['A.csv', 'A-Accel.csv'];
+    for (const filename of files) await send('write', { filename, data: [[0, 1]] });
+    const restore = abortMetadataWrite('B-Accel.csv');
+    try {
+        const reply = await send('renameRecording', { files, base: 'A', newBase: 'B' });
+        assert.equal(reply.success, false);
+    } finally { restore(); }
+    assert.deepEqual((await send('getFileCountFromIndexedDB')).allData, files.sort());
+});
+
 integration('queued partial writes, paired rename collision, CSV and ZIP retain order and columns', async () => {
     const send = worker();
     const files = ['A.csv', 'A-Accel.csv'];
@@ -46,4 +87,18 @@ integration('queued partial writes, paired rename collision, CSV and ZIP retain 
     const zip = await JSZip.loadAsync(await replies[7].blob.arrayBuffer());
     assert.equal(await zip.file('B-1/B-1.csv').async('string'), csv);
     assert.equal(await zip.file('B-1/B-1-Accel.csv').async('string'), 'Counter,X,Y,Z\n0,-1,2,3');
+});
+
+integration('delete removes the chunks too and a failed export does not stall the queue', async () => {
+    const send = worker();
+    const filename = 'A.csv';
+    await send('write', { filename, data: [[0, 1]] });
+    await send('write', { filename: 'B.csv', data: [[0, 2]] });
+    await send('deleteFile', { filename });
+    assert.deepEqual((await send('getFileCountFromIndexedDB')).allData, ['B.csv']);
+    assert.equal((await send('saveDataByFilename', { filename, selectedChannels: [1] })).success, false);
+    assert.equal((await send('write', { filename, data: [[0, 3]] })).success, true);
+    await send('deleteAll');
+    assert.deepEqual((await send('getFileCountFromIndexedDB')).allData, []);
+    assert.equal((await send('write', { filename, data: [[0, 4]] })).success, true);
 });
