@@ -1,11 +1,9 @@
-# Sample workflow for building and deploying a Next.js site to GitHub Pages
-#
-# To get started with Next.js see: https://nextjs.org/docs/getting-started
-#
+# Chords Web lets users view, filter and record biosignals from compatible boards in a browser.
+# This workflow builds the static app for production and fork previews on GitHub Pages.
 name: Deploy Next.js site to Pages
 
+# The dev filter applies to the pushed branch or the target branch of a pull request.
 on:
-  # Runs on pushes targeting the default branch
   push:
     branches-ignore : 
       - "**dev**"
@@ -13,28 +11,50 @@ on:
     branches-ignore : 
       - "**dev**"
 
-  # Allows you to run this workflow manually from the Actions tab
+  # Manual runs use the same publishing rules as pushes.
   workflow_dispatch:
 
-# Sets permissions of the GITHUB_TOKEN to allow deployment to GitHub Pages
+# Jobs start with read-only access to the repository.
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
-# Allow only one concurrent deployment, skipping runs queued between the run in-progress and latest queued.
-# However, do NOT cancel in-progress runs as we want to allow these production deployments to complete.
+# Queue builds by ref so a PR cannot replace a pending production run.
 concurrency:
-  group: "pages"
+  group: pages-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  # Build job
+  # PRs produce a review artifact without publishing to Pages.
   build:
+    # Use the repository owner, not the person who pushed, to select / or /Chords-Web/.
+    env:
+      NEXT_PUBLIC_GITHUB_ACTOR: ${{ github.repository_owner }}
+    permissions:
+      contents: read
+      pages: read
     runs-on: ubuntu-latest
+    # Only an explicit publish flag allows the deployment job to run.
+    outputs:
+      publish: ${{ steps.target.outputs.publish }}
     steps:
+      # Only upstream main publishes to production. Eligible fork branches share one preview site.
+      # Bash distinguishes main from Main; GitHub Actions string comparisons do not.
+      - name: Check Pages target
+        id: target
+        if: github.ref_type == 'branch' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        shell: bash
+        env:
+          IS_FORK: ${{ github.event.repository.fork }}
+
+        run: |
+          if [[ "$GITHUB_REPOSITORY" == 'upsidedownlabs/Chords-Web' && "$GITHUB_REF_NAME" == 'main' ]] ||
+             [[ "$IS_FORK" == 'true' && "$GITHUB_REF_NAME" != *dev* ]]; then
+            echo 'publish=true' >> "$GITHUB_OUTPUT"
+          fi
+      # Build the revision selected by the triggering event.
       - name: Checkout
         uses: actions/checkout@v4
+      # Use Yarn when yarn.lock exists; otherwise use npm ci and the local Next.js binary.
       - name: Detect package manager
         id: detect-package-manager
         run: |
@@ -52,45 +72,57 @@ jobs:
             echo "Unable to determine package manager"
             exit 1
           fi
+      # Cache package downloads separately from the Next.js build cache.
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
           node-version: "20"
           cache: ${{ steps.detect-package-manager.outputs.manager }}
+      # Read the Pages configuration. Next.js sets the asset paths itself.
       - name: Setup Pages
         uses: actions/configure-pages@v5
-        with:
-          # Automatically inject basePath in your Next.js configuration file and disable
-          # server side image optimization (https://nextjs.org/docs/api-reference/next/image#unoptimized).
 
-          # You may remove this line if you want to manage the configuration yourself.
-          static_site_generator: next
+      # Reuse compiled Next.js output to speed up incremental builds.
       - name: Restore cache
         uses: actions/cache@v4
         with:
           path: |
             .next/cache
-          # Generate a new cache whenever packages or source files change.
           key: ${{ runner.os }}-nextjs-${{ hashFiles('*/package-lock.json', '/yarn.lock') }}-${{ hashFiles('.[jt]s', '*.[jt]sx') }}
-          # If source files changed but packages didn't, rebuild from a prior cache.
           restore-keys: |
             ${{ runner.os }}-nextjs-${{ hashFiles('*/package-lock.json', '*/yarn.lock') }}-
+      # Install application dependencies with the package manager selected above.
       - name: Install dependencies
         run: ${{ steps.detect-package-manager.outputs.manager }} ${{ steps.detect-package-manager.outputs.command }}
+      # Install the runner used by the manifest generation step.
       - name: Install ts-node 
         run: npm install -g ts-node
+      # Generate the start URL and icon paths for this site before Next.js copies public/.
       - name: Run manifest generation script
         run: ts-node scripts/generateManifest.mjs
+      # The static export includes Google Analytics only when a measurement ID is set.
       - name: Build with Next.js
         run: ${{ steps.detect-package-manager.outputs.runner }} next build
         env:
           NEXT_PUBLIC_GA_ID: ${{ secrets.NEXT_PUBLIC_GA_ID }}
+      # Package out/ so deployment uses the exact files produced by this build.
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
           path: ./out
-# Deployment job
+
+  # Publish only after a successful build and an eligible branch check.
   deploy:
+    if: needs.build.outputs.publish == 'true'
+    # Only one deployment can update this repository's Pages site at a time.
+    concurrency:
+      group: pages-site
+      cancel-in-progress: false
+    permissions:
+      # Pages requires write access and an OIDC token to verify the deployment source.
+      pages: write
+      id-token: write
+    # Apply the repository's Pages protection rules and expose the deployed URL.
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
