@@ -67,6 +67,14 @@ function validateInput(hex: string, amount: number): void {
 export const lightThemeColors = customColorsArray.map(hex => darkenColor(hex, 0.2));
 export const darkThemeColors = customColorsArray.map(hex => lightenColor(hex, 0.1));
 
+// Accelerometer X / Y / Z traces: three well-separated hues from the same
+// palette (orange, blue, green), adjusted for the theme like the channel lines.
+const ACCEL_COLOR_INDICES = [14, 5, 10];
+export const accelThemeColors: Record<'light' | 'dark', string[]> = {
+  light: ACCEL_COLOR_INDICES.map(i => lightThemeColors[i]),
+  dark: ACCEL_COLOR_INDICES.map(i => darkThemeColors[i]),
+};
+
 // Helper function to retrieve a color based on channel index and theme
 export function getCustomColor(index: number, theme: 'light' | 'dark'): string {
   if (!Number.isInteger(index) || index < 0) {

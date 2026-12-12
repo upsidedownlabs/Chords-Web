@@ -87,6 +87,8 @@ interface ConnectionProps {
     currentSnapshot: number;
     Zoom: number;
     snapShotRef: React.RefObject<boolean[]>;
+    accelstream?: (x: number, y: number, z: number) => void; // NPG Lite Band accelerometer samples (raw int16)
+    Accel?: (isAvailable: boolean) => void; // whether the connected device streams accelerometer data
 }
 
 // Visualizers offered by the app switcher, in menu order.
@@ -124,7 +126,9 @@ const Connection: React.FC<ConnectionProps> = ({
     timeBase,
     setTimeBase,
     currentSamplingRate,
-    setCurrentSamplingRate
+    setCurrentSamplingRate,
+    accelstream,
+    Accel,
 }) => {
 
     // States and Refs for Connection & Recording
@@ -203,6 +207,16 @@ const Connection: React.FC<ConnectionProps> = ({
     );
 
     const currentFileNameRef = useRef<string>("");
+    // NPG Lite Band: accelerometer rows of the current recording, saved to
+    // their own file (the accelerometer is not sampled with the channels).
+    const accelFileNameRef = useRef<string>("");
+    const accelBufferRef = useRef<number[][]>([]);
+    const ACCEL_FLUSH_SIZE = 100; // about once a second at 100 Hz
+    const ACCEL_COLUMNS = ["AccelX", "AccelY", "AccelZ"]; // raw int16 readings
+    // Optional name for the current recording, typed next to the end-time
+    // button; applied to the files when the recording stops.
+    const [recordingName, setRecordingName] = useState<string>("");
+    const recordingNameRef = useRef<string>("");
     const initialSelectedChannelsRef = useRef<any[]>([1]);
 
     // Buffer Management
@@ -554,6 +568,38 @@ const Connection: React.FC<ConnectionProps> = ({
     const writeToIndexedDB = (data: number[][], filename: string, canvasCount: number, selectChannel: number[]) => {
         workerRef.current?.postMessage({ action: 'write', data, filename, canvasCount, selectChannel });
     };
+
+    const flushAccelBuffer = () => {
+        const rows = accelBufferRef.current;
+        const filename = accelFileNameRef.current;
+        if (rows.length === 0 || !filename) return;
+        accelBufferRef.current = [];
+        if (!workerRef.current) initializeWorker();
+        workerRef.current?.postMessage({ action: 'write', data: rows, filename, columns: ACCEL_COLUMNS });
+    };
+
+    // Rename a recording in IndexedDB; resolves with the name it now has.
+    const renameRecording = (filename: string, newFilename: string) =>
+        new Promise<string>((resolve) => {
+            if (!workerRef.current) initializeWorker();
+            const worker = workerRef.current;
+            if (!worker) return resolve(filename);
+            worker.onmessage = (event) => {
+                const reply = event.data;
+                if (reply.action !== 'renameFile' || reply.filename !== filename) return;
+                if (!reply.success) {
+                    toast.error(`Could not rename '${filename}': ${reply.error}`);
+                    resolve(filename);
+                } else {
+                    resolve(reply.newFilename);
+                }
+            };
+            worker.postMessage({ action: 'renameFile', filename, newFilename });
+        });
+
+    // Keep letters, digits, "-" and "_"; spaces become "_".
+    const sanitizeRecordingName = (name: string) =>
+        name.trim().replace(/\s+/g, "_").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 50);
 
     const saveAllDataAsZip = async () => {
         try {
@@ -1135,13 +1181,21 @@ const Connection: React.FC<ConnectionProps> = ({
     const SERVICE_UUID = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
     const DATA_CHAR_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a8";
     const CONTROL_CHAR_UUID = "0000ff01-0000-1000-8000-00805f9b34fb";
+    // NPG Lite Band: accelerometer (LIS3DH) notifications. Each notification
+    // holds one or more 7-byte records: 1 counter + int16 X, Y, Z (big-endian).
+    const IMU_CHAR_UUID = "5a153fa9-7be0-400c-8ef8-d84502b31c4d";
+    const IMU_SAMPLE_SIZE = 7;
+    // The characteristic and the listener added to it (kept so the same
+    // function can be removed on disconnect, from a later render).
+    const imuCharRef = useRef<{ char: any; handler: (event: Event) => void } | null>(null);
+    // Rates the filters have coefficients for. The band streams at 500 or
+    // 1000 sps; the rate is measured after connecting and snapped to one of these.
+    const BLE_RATES = [250, 500, 1000];
+    const measuredRateRef = useRef<number>(0);
 
     let prevSampleCounter: number | null = null;
     const samplesReceivedRef = useRef(0);
     let channelData: number[] = [];
-    const SINGLE_SAMPLE_LEN = 7; // Each sample is 7 bytes: 1 counter + 3 × 2-byte channels
-    const BLOCK_COUNT = 10; // 10 samples batched per notification
-    const NEW_PACKET_LEN = SINGLE_SAMPLE_LEN * BLOCK_COUNT; // 100 bytes
     interface BluetoothRemoteGATTCharacteristicExtended extends EventTarget {
         value?: DataView;
     }
@@ -1235,19 +1289,44 @@ const Connection: React.FC<ConnectionProps> = ({
 
         const config = deviceConfigRef.current;
         const value = target.value;
-        const newPacketLen = config.sampleLength * BLOCK_COUNT;
 
-        if (value.byteLength === newPacketLen) {
-            for (let i = 0; i < newPacketLen; i += config.sampleLength) {
-                const sampleBuffer = value.buffer.slice(i, i + config.sampleLength);
-                const sampleDataView = new DataView(sampleBuffer);
-                processSample(sampleDataView);
+        // NPG Lite sends 10 samples per notification, the NPG Lite Band 20:
+        // accept any whole number of samples.
+        if (value.byteLength > 0 && value.byteLength % config.sampleLength === 0) {
+            for (let i = 0; i < value.byteLength; i += config.sampleLength) {
+                processSample(new DataView(value.buffer, value.byteOffset + i, config.sampleLength));
             }
-        } else if (value.byteLength === config.sampleLength) {
-            processSample(new DataView(value.buffer));
         } else {
             console.log("Unexpected packet length: " + value.byteLength);
         }
+    }
+
+    function handleIMUNotification(event: Event): void {
+        const target = event.target as BluetoothRemoteGATTCharacteristicExtended;
+        const value = target.value;
+        if (!value) return;
+        const recording = isRecordingRef.current && accelFileNameRef.current !== "";
+        const count = Math.floor(value.byteLength / IMU_SAMPLE_SIZE);
+        for (let s = 0; s < count; s++) {
+            const b = s * IMU_SAMPLE_SIZE;
+            const x = value.getInt16(b + 1, false);
+            const y = value.getInt16(b + 3, false);
+            const z = value.getInt16(b + 5, false);
+            accelstream?.(x, y, z);
+            if (recording) accelBufferRef.current.push([value.getUint8(b), x, y, z]);
+        }
+        if (recording && accelBufferRef.current.length >= ACCEL_FLUSH_SIZE) flushAccelBuffer();
+    }
+
+    // (Re)build the BLE filters for a sampling rate. New instances, so no
+    // state computed with the old coefficients carries over.
+    function setupBleFilters(channelCount: number, rate: number): void {
+        notchFiltersRef.current = Array.from({ length: channelCount }, () => new Notch());
+        EXGFiltersRef.current = Array.from({ length: channelCount }, () => new EXGFilter());
+        onehighRef.current = Array.from({ length: channelCount }, () => new HighPassFilter());
+        onehighRef.current.forEach(filter => filter.setSamplingRate(rate));
+        notchFiltersRef.current.forEach(filter => filter.setbits(rate));
+        EXGFiltersRef.current.forEach(filter => filter.setbits("12", rate));
     }
     // Function to get battery icon based on level
     const getBatteryIcon = (level: number | null) => {
@@ -1306,14 +1385,8 @@ const Connection: React.FC<ConnectionProps> = ({
             const channelCount = deviceConfigRef.current.maxChannels;
             console.log("Initializing filters for", channelCount, "channels");
 
-            notchFiltersRef.current = Array.from({ length: channelCount }, () => new Notch());
-            EXGFiltersRef.current = Array.from({ length: channelCount }, () => new EXGFilter());
-            onehighRef.current = Array.from({ length: channelCount }, () => new HighPassFilter());
-
-            // Set filter parameters
-            onehighRef.current.forEach(filter => filter.setSamplingRate(500));
-            notchFiltersRef.current.forEach(filter => filter.setbits(500));
-            EXGFiltersRef.current.forEach(filter => filter.setbits("12", 500));
+            // Start at 500 sps; the real rate is measured once samples arrive.
+            setupBleFilters(channelCount, 500);
 
             const service = await server.getPrimaryService(SERVICE_UUID);
             const controlChar = await service.getCharacteristic(CONTROL_CHAR_UUID);
@@ -1347,6 +1420,18 @@ const Connection: React.FC<ConnectionProps> = ({
                 }
             }
 
+            // NPG Lite Band: stream the accelerometer too, if the device has one.
+            let hasAccel = false;
+            try {
+                const imuChar = await service.getCharacteristic(IMU_CHAR_UUID);
+                await imuChar.startNotifications();
+                imuChar.addEventListener("characteristicvaluechanged", handleIMUNotification);
+                imuCharRef.current = { char: imuChar, handler: handleIMUNotification };
+                hasAccel = true;
+            } catch {
+                imuCharRef.current = null; // NPG Lite (no accelerometer)
+            }
+
             const encoder = new TextEncoder();
             await controlChar.writeValue(encoder.encode("START"));
             await dataChar.startNotifications();
@@ -1374,6 +1459,8 @@ const Connection: React.FC<ConnectionProps> = ({
             setSelectedChannel(1);
             setCurrentSamplingRate(500);
             samplingrateref.current = 500;
+            measuredRateRef.current = 0;
+            Accel?.(hasAccel);
 
             // Clear any existing interval
             if (disconnectIntervalRef.current) {
@@ -1390,6 +1477,20 @@ const Connection: React.FC<ConnectionProps> = ({
                         clearInterval(disconnectIntervalRef.current);
                         disconnectIntervalRef.current = null;
                     }
+                } else {
+                    // Measure the stream rate (the band runs at 500 or 1000 sps).
+                    // Switch only when two windows in a row agree, so one
+                    // short or bursty window never changes the filters.
+                    const perSec = samplesReceivedRef.current;
+                    const rate = BLE_RATES.reduce((best, r) =>
+                        Math.abs(Math.log(r / perSec)) < Math.abs(Math.log(best / perSec)) ? r : best);
+                    if (rate === measuredRateRef.current && rate !== samplingrateref.current) {
+                        samplingrateref.current = rate;
+                        setupBleFilters(deviceConfigRef.current.maxChannels, rate);
+                        setCurrentSamplingRate(rate);
+                        console.log(`BLE stream runs at ${rate} sps: filters set to ${rate} Hz`);
+                    }
+                    measuredRateRef.current = rate;
                 }
                 samplesReceivedRef.current = 0;
             }, 1000);
@@ -1429,8 +1530,9 @@ const Connection: React.FC<ConnectionProps> = ({
             setLeftArrowClickCount(0);
             SetCurrentSnapshot(0);
 
-            // Reset battery state
+            // Reset battery and accelerometer state
             setBatteryLevel(null);
+            Accel?.(false);
             // Reset device configuration
             deviceConfigRef.current = defaultConfig;
             maxCanvasElementCountRef.current = 1;
@@ -1455,6 +1557,18 @@ const Connection: React.FC<ConnectionProps> = ({
             const dataChar = await service.getCharacteristic(DATA_CHAR_UUID);
             await dataChar.stopNotifications();
             dataChar.removeEventListener("characteristicvaluechanged", handleNotification);
+
+            // Stop accelerometer notifications if they exist
+            if (imuCharRef.current) {
+                try {
+                    const { char, handler } = imuCharRef.current;
+                    char.removeEventListener("characteristicvaluechanged", handler);
+                    await char.stopNotifications();
+                } catch (error) {
+                    console.log("Error stopping accelerometer notifications:", error);
+                }
+                imuCharRef.current = null;
+            }
 
             // Stop battery notifications if they exist
             if (batteryCharacteristicRef.current) {
@@ -1705,10 +1819,13 @@ const Connection: React.FC<ConnectionProps> = ({
             setRecordingElapsedTime(Date.now());
             setIsRecordButtonDisabled(true);
 
-            const filename = `ChordsWeb-${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-` +
-                `${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}.csv`;
+            const base = `ChordsWeb-${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-` +
+                `${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
 
-            currentFileNameRef.current = filename;
+            currentFileNameRef.current = `${base}.csv`;
+            // The band's accelerometer goes to its own file.
+            accelBufferRef.current = [];
+            accelFileNameRef.current = imuCharRef.current ? `${base}-Accel.csv` : "";
         }
     };
 
@@ -1737,8 +1854,24 @@ const Connection: React.FC<ConnectionProps> = ({
 
         recordingStartTimeRef.current = 0;
         existingRecordRef.current = undefined;
+
+        flushAccelBuffer();
+        const files = [currentFileNameRef.current, accelFileNameRef.current].filter(Boolean);
+        accelFileNameRef.current = "";
+
+        // Name typed during the recording: it replaces the "ChordsWeb" prefix,
+        // the date and time stay (e.g. "Arm_test-20261211-154530.csv").
+        const name = sanitizeRecordingName(recordingNameRef.current);
+        recordingNameRef.current = "";
+        setRecordingName("");
+
         // Re-fetch datasets from IndexedDB after recording stops
         const fetchData = async () => {
+            if (name) {
+                for (const file of files) {
+                    await renameRecording(file, file.replace(/^ChordsWeb/, name));
+                }
+            }
             const data = await getFileCountFromIndexedDB();
             setDatasets(data); // Update datasets with the latest data
         };
@@ -1948,6 +2081,28 @@ const Connection: React.FC<ConnectionProps> = ({
                                 </PopoverContent>
                             </Popover>
                         </div>
+                        <TooltipProvider>
+                            <Tooltip>
+                                <TooltipTrigger asChild>
+                                    <Input
+                                        type="text"
+                                        placeholder="File name"
+                                        aria-label="Recording file name (optional)"
+                                        value={recordingName}
+                                        maxLength={50}
+                                        onChange={(e) => {
+                                            setRecordingName(e.target.value);
+                                            recordingNameRef.current = e.target.value;
+                                        }}
+                                        onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+                                        className="h-9 w-36 rounded-xl"
+                                    />
+                                </TooltipTrigger>
+                                <TooltipContent>
+                                    <p>Optional: the recording is saved under this name when it stops</p>
+                                </TooltipContent>
+                            </Tooltip>
+                        </TooltipProvider>
                     </div>
                 )}
             </div>

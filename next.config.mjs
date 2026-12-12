@@ -12,6 +12,9 @@ const isGithubActor = process.env.NEXT_PUBLIC_GITHUB_ACTOR === "upsidedownlabs" 
 const config = {
   reactStrictMode: true,
   output: "export", // Ensures it works with static export
+  experimental: {
+    agentUpgrade: false, // no Next.js upgrade reminders during dev/build
+  },
   basePath: isGithubActor ? "" : "/Chords-Web",
   assetPrefix: isGithubActor ? "" : "/Chords-Web",
   images: {

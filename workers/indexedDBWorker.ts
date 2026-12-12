@@ -5,8 +5,17 @@ let canvasCount = 0;
 let selectedChannels: number[] = [];
 const CHUNK_SIZE = 1000; // Store data in chunks of 1000 arrays
 
-self.onmessage = async (event) => {
-    const { action, data, filename, selectedChannels: channels, canvasElementCount } = event.data;
+// Handle messages one at a time, in the order they arrive, so a rename sent
+// when a recording stops always runs after the writes queued before it.
+let messageQueue: Promise<void> = Promise.resolve();
+self.onmessage = (event) => {
+    messageQueue = messageQueue
+        .then(() => handleMessage(event))
+        .catch((error) => console.warn('Worker message failed:', error));
+};
+
+const handleMessage = async (event: MessageEvent) => {
+    const { action, data, filename, selectedChannels: channels, canvasElementCount, columns, newFilename } = event.data;
 
     // Open IndexedDB
     const db = await openIndexedDB();
@@ -37,7 +46,7 @@ self.onmessage = async (event) => {
 
         case 'write':
             try {
-                const success = await writeToIndexedDB(db, data, filename);
+                const success = await writeToIndexedDB(db, data, filename, columns);
                 handlePostMessage({ 
                     action: 'writeComplete', 
                     filename, 
@@ -97,6 +106,20 @@ self.onmessage = async (event) => {
             });
             break;
 
+        case 'renameFile':
+            try {
+                const renamed = await renameFile(db, filename, newFilename);
+                handlePostMessage({ success: true, action: 'renameFile', filename, newFilename: renamed });
+            } catch (error) {
+                handlePostMessage({
+                    success: false,
+                    action: 'renameFile',
+                    filename,
+                    error: error instanceof Error ? error.message : 'Failed to rename file',
+                });
+            }
+            break;
+
         case 'deleteAll':
             await deleteAllDataFromIndexedDB();
             handlePostMessage({ 
@@ -117,6 +140,9 @@ interface FileMetadata {
     totalRecords: number;
     lastUpdated: Date;
     created: Date;
+    // Column names after "Counter" for files that are not channel recordings
+    // (e.g. the accelerometer file); channel files leave this unset.
+    columns?: string[];
 }
 
 // Function to open IndexedDB
@@ -203,11 +229,13 @@ const updateFileMetadata = async (db: IDBDatabase, metadata: FileMetadata): Prom
 const writeToIndexedDB = async (
     db: IDBDatabase,
     data: number[][],
-    filename: string
+    filename: string,
+    columns?: string[]
 ): Promise<boolean> => {
     try {
         // Get or create metadata
         const metadata = await getFileMetadata(db, filename);
+        if (columns && !metadata.columns) metadata.columns = columns;
 
         // Calculate which chunks we need to write
         const startIndex = metadata.totalRecords;
@@ -361,8 +389,17 @@ const readFileData = async (
 };
 
 // Function to convert data to CSV
-const convertToCSV = (data: any[], canvasCount: number, selectedChannels: number[]): string => {
+const convertToCSV = (data: any[], canvasCount: number, selectedChannels: number[], columns?: string[]): string => {
     if (!Array.isArray(data) || data.length === 0) return "";
+
+    // Files with their own columns (accelerometer) are stored row by row as
+    // written: Counter followed by those columns.
+    if (columns) {
+        const lines = data
+            .filter((item) => Array.isArray(item) && item.length > 0)
+            .map((item: number[]) => item.join(","));
+        return [["Counter", ...columns].join(","), ...lines].join("\n");
+    }
 
     // Generate the header dynamically for the selected channels
     const header = ["Counter", ...selectedChannels.map((channel) => `Channel${channel}`)];
@@ -430,7 +467,7 @@ const saveAllDataAsZip = async (canvasCount: number, selectedChannels: number[])
         for (const metadata of allMetadata) {
             try {
                 const content = await readFileData(db, metadata.filename);
-                const csvData = convertToCSV(content, canvasCount, selectedChannels);
+                const csvData = convertToCSV(content, canvasCount, selectedChannels, metadata.columns);
                 zip.file(metadata.filename, csvData);
             } catch (error) {
                 console.warn(`Error processing record ${metadata.filename}:`, error);
@@ -480,7 +517,7 @@ const saveDataByFilename = async (
         }
 
         try {
-            const csvData = convertToCSV(content, canvasCount, selectedChannels);
+            const csvData = convertToCSV(content, canvasCount, selectedChannels, metadata.columns);
             const blob = new Blob([csvData], { type: "text/csv;charset=utf-8" });
             return blob;
         } catch (conversionError) {
@@ -491,6 +528,52 @@ const saveDataByFilename = async (
         console.warn("Error during file download:", error);
         throw new Error("Error occurred during file download.");
     }
+};
+
+// Rename a recording: copy its metadata and chunks under the new name, then
+// delete the old ones. If the name is taken, "-1", "-2", ... is added before
+// ".csv". Returns the name the file now has.
+const renameFile = async (db: IDBDatabase, filename: string, newFilename: string): Promise<string> => {
+    if (!filename || !newFilename) throw new Error('Both the old and the new file name are required.');
+    if (filename === newFilename) return filename;
+
+    const getMetadata = (name: string) =>
+        performIndexDBTransaction(db, "FileMetadata", "readonly", (store) =>
+            new Promise<FileMetadata | undefined>((resolve, reject) => {
+                const request = store.get(name);
+                request.onsuccess = () => resolve(request.result);
+                request.onerror = () => reject(request.error);
+            })
+        );
+
+    const metadata = await getMetadata(filename);
+    if (!metadata) throw new Error(`No recording named '${filename}'.`);
+
+    const stem = newFilename.replace(/\.csv$/i, "");
+    let target = `${stem}.csv`;
+    for (let n = 1; await getMetadata(target); n++) target = `${stem}-${n}.csv`;
+
+    await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(["FileMetadata", "DataChunks"], "readwrite");
+        const chunks = tx.objectStore("DataChunks");
+        const request = chunks.index("byFilename").openCursor(IDBKeyRange.only(filename));
+        request.onsuccess = () => {
+            const cursor = request.result;
+            if (cursor) {
+                chunks.put({ ...cursor.value, filename: target });
+                cursor.delete();
+                cursor.continue();
+            }
+        };
+        request.onerror = () => reject(request.error);
+        const metaStore = tx.objectStore("FileMetadata");
+        metaStore.put({ ...metadata, filename: target });
+        metaStore.delete(filename);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error);
+    });
+    return target;
 };
 
 // Function to get file count from IndexedDB
