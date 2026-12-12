@@ -1,0 +1,62 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { BleNotifications } from '../src/components/bleNotifications';
+
+class Characteristic extends EventTarget {
+    stops = 0;
+    async startNotifications() {}
+    async stopNotifications() { this.stops++; }
+    notify() { this.dispatchEvent(new Event('characteristicvaluechanged')); }
+}
+
+const handler = () => {};
+function session() {
+    const server = { connected: true, disconnect() { this.connected = false; } };
+    return { server, stream: new BleNotifications(server) };
+}
+
+test('only a missing characteristic permits a connection without IMU', async () => {
+    const { stream } = session();
+    const missing = new DOMException('missing', 'NotFoundError');
+    assert.equal(await stream.subscribeIMU(async () => { throw missing; }, handler), null);
+    await assert.rejects(stream.subscribeIMU(async () => { throw new Error('lookup'); }, handler), /lookup/);
+    const imu = new Characteristic();
+    imu.startNotifications = async () => { throw missing; };
+    await assert.rejects(stream.subscribeIMU(async () => imu, handler), /missing/);
+    await stream.close();
+    assert.equal(imu.stops, 1);
+});
+
+test('an in-flight subscription cannot attach after teardown', async () => {
+    const { stream } = session();
+    const data = new Characteristic();
+    const pending = stream.subscribe(data, () => assert.fail('stale listener'));
+    const closing = stream.close();
+    await assert.rejects(pending, /closed/);
+    await closing;
+    data.notify();
+});
+
+for (const dropped of [false, true]) {
+    test(`cleanup detaches all listeners even if stop fails; dropped=${dropped}`, async () => {
+        const { stream, server } = session();
+        const imu = new Characteristic();
+        const data = new Characteristic();
+        let calls = 0;
+        const count = () => { calls++; };
+        assert.equal(await stream.subscribeIMU(async () => imu, count), imu);
+        await stream.subscribe(data, count);
+        imu.notify();
+        data.notify();
+        assert.equal(calls, 2);
+        server.connected = !dropped;
+        imu.stopNotifications = async () => { throw new Error('lost'); };
+        await stream.close();
+        await stream.close();
+        imu.notify();
+        data.notify();
+        assert.equal(calls, 2);
+        assert.equal(server.connected, false);
+        assert.equal(data.stops, dropped ? 0 : 1);
+    });
+}

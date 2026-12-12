@@ -3,6 +3,7 @@ import React, { useState, useRef, useCallback, useEffect } from "react";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { EXGFilter, Notch, HighPassFilter } from './filters';
+import { BleNotifications } from './bleNotifications';
 import { createRateDetector } from './bleRate';
 import { MAX_REPFORGE_CHANNELS } from './RepForge';
 import { useTheme } from "next-themes";
@@ -252,7 +253,7 @@ const Connection: React.FC<ConnectionProps> = ({
 
     // Add these refs and states with your other useRef declarations
     const deviceConfigRef = useRef<DeviceConfig>(defaultConfig);
-    const batteryCharacteristicRef = useRef<any | null>(null); // Ref for battery characteristic
+
     const [batteryLevel, setBatteryLevel] = useState<number | null>(null); // Battery level percentage for UI
     const [deviceConfig, setDeviceConfig] = useState<DeviceConfig>(defaultConfig);
     const disconnectIntervalRef = useRef<NodeJS.Timeout | null>(null);
@@ -1077,9 +1078,7 @@ const Connection: React.FC<ConnectionProps> = ({
     // holds one or more 7-byte records: 1 counter + int16 X, Y, Z (big-endian).
     const IMU_CHAR_UUID = "5a153fa9-7be0-400c-8ef8-d84502b31c4d";
     const IMU_SAMPLE_SIZE = 7;
-    // The characteristic and the listener added to it (kept so the same
-    // function can be removed on disconnect, from a later render).
-    const imuCharRef = useRef<{ char: any; handler: (event: Event) => void } | null>(null);
+    const imuCharRef = useRef<EventTarget | null>(null);
 
 
     let prevSampleCounter: number | null = null;
@@ -1092,7 +1091,8 @@ const Connection: React.FC<ConnectionProps> = ({
     const notchFiltersRef = useRef<Notch[]>([]);
     const onehighRef = useRef<HighPassFilter[]>([]);
     const EXGFiltersRef = useRef<EXGFilter[]>([]);
-    const connectedDeviceRef = useRef<any | null>(null); // UseRef for device tracking
+    const bleRef = useRef<BleNotifications | null>(null);
+    const mountedRef = useRef(false);
 
     // // Initialize filters when device connects or channel count changes
     // useEffect(() => {
@@ -1232,6 +1232,7 @@ const Connection: React.FC<ConnectionProps> = ({
     };
 
     async function connectBLE(): Promise<void> {
+        let stream: BleNotifications | null = null;
         try {
             setIsfftLoading(true);
             const nav = navigator as any;
@@ -1246,8 +1247,7 @@ const Connection: React.FC<ConnectionProps> = ({
                 optionalServices: [SERVICE_UUID, BATTERY_CHAR_UUID ? BATTERY_CHAR_UUID : ""].filter(Boolean),
             });
 
-            // Update configuration based on device name
-            updateDeviceConfiguration(device.name || "");
+            if (!mountedRef.current) return;
 
             const server = await device.gatt?.connect();
             if (!server) {
@@ -1255,10 +1255,23 @@ const Connection: React.FC<ConnectionProps> = ({
                 return;
             }
 
-            connectedDeviceRef.current = device;
+            stream = new BleNotifications(server);
+            if (!mountedRef.current) return stream.close();
+            bleRef.current = stream;
+
+            const service = await server.getPrimaryService(SERVICE_UUID);
+            const controlChar = await service.getCharacteristic(CONTROL_CHAR_UUID);
+            const dataChar = await service.getCharacteristic(DATA_CHAR_UUID);
+            const imu = await stream.subscribeIMU(
+                () => service.getCharacteristic(IMU_CHAR_UUID), handleIMUNotification
+            );
+            if (bleRef.current !== stream) return;
+            // Leave the previous channel configuration intact if IMU setup fails.
+            updateDeviceConfiguration(device.name || "");
 
             // IMPORTANT: Wait for state updates to complete
             await new Promise(resolve => setTimeout(resolve, 100));
+            if (bleRef.current !== stream) return;
 
             // Initialize filters with new channel count - use the updated value
             const channelCount = deviceConfigRef.current.maxChannels;
@@ -1267,18 +1280,12 @@ const Connection: React.FC<ConnectionProps> = ({
             // Start at 500 sps; the real rate is measured once samples arrive.
             setupBleFilters(channelCount, 500);
 
-            const service = await server.getPrimaryService(SERVICE_UUID);
-            const controlChar = await service.getCharacteristic(CONTROL_CHAR_UUID);
-            const dataChar = await service.getCharacteristic(DATA_CHAR_UUID);
 
             // Try to get battery characteristic if device supports it
             if (deviceConfigRef.current.hasBattery && BATTERY_CHAR_UUID) {
                 try {
                     const batteryChar = await service.getCharacteristic(BATTERY_CHAR_UUID);
-                    batteryCharacteristicRef.current = batteryChar;
-                    await batteryChar.startNotifications();
-
-                    batteryChar.addEventListener("characteristicvaluechanged", (event: any) => {
+                    await stream.subscribe(batteryChar, (event) => {
                         const target = event.target as BluetoothRemoteGATTCharacteristicExtended;
                         if (target.value && target.value.byteLength === 1) {
                             const batteryValue = target.value.getUint8(0);
@@ -1299,23 +1306,12 @@ const Connection: React.FC<ConnectionProps> = ({
                 }
             }
 
-            // NPG Lite Band: stream the accelerometer too, if the device has one.
-            await releaseIMU(); // a subscription left from an earlier attempt
-            let hasAccel = false;
-            try {
-                const imuChar = await service.getCharacteristic(IMU_CHAR_UUID);
-                await imuChar.startNotifications();
-                imuChar.addEventListener("characteristicvaluechanged", handleIMUNotification);
-                imuCharRef.current = { char: imuChar, handler: handleIMUNotification };
-                hasAccel = true;
-            } catch {
-                imuCharRef.current = null; // NPG Lite (no accelerometer)
-            }
-
             const encoder = new TextEncoder();
             await controlChar.writeValue(encoder.encode("START"));
-            await dataChar.startNotifications();
-            dataChar.addEventListener("characteristicvaluechanged", handleNotification);
+            await stream.subscribe(dataChar, handleNotification);
+            if (bleRef.current !== stream) return;
+            imuCharRef.current = imu;
+            const hasAccel = imu !== null;
 
             // Update all relevant state with the new channel count
             setSelectedChannels(Array.from({ length: channelCount }, (_, i) => i + 1));
@@ -1368,22 +1364,15 @@ const Connection: React.FC<ConnectionProps> = ({
             console.log("Connected with", channelCount, "channels");
 
         } catch (error) {
-            console.log("Error: " + (error instanceof Error ? error.message : error));
-            await releaseIMU(); // setup failed after subscribing to the accelerometer
+            if (stream && bleRef.current === stream) {
+                bleRef.current = null;
+                imuCharRef.current = null;
+                setBatteryLevel(null);
+                await stream.close();
+                toast.error("BLE setup failed. Please reconnect the device.");
+            }
+            console.warn("BLE connection failed:", error);
             setIsfftLoading(false);
-        }
-    }
-
-    // Remove the accelerometer listener and stop its notifications.
-    async function releaseIMU(): Promise<void> {
-        const imu = imuCharRef.current;
-        if (!imu) return;
-        imuCharRef.current = null;
-        try {
-            imu.char.removeEventListener("characteristicvaluechanged", imu.handler);
-            await imu.char.stopNotifications();
-        } catch (error) {
-            console.log("Error stopping accelerometer notifications:", error);
         }
     }
 
@@ -1394,7 +1383,7 @@ const Connection: React.FC<ConnectionProps> = ({
     async function disconnect(): Promise<void> {
         stopRecording();
         try {
-            console.log("helo");
+            isDeviceConnectedRef.current = false;
             setIsDeviceConnected(false); // Update connection state
             setFFTDeviceConnected(false);
             setRepForgeDeviceConnected(false);
@@ -1426,33 +1415,11 @@ const Connection: React.FC<ConnectionProps> = ({
                 disconnectIntervalRef.current = null;
             }
 
-            const server = connectedDeviceRef.current.gatt;
-            if (!server || !server.connected) {
-                connectedDeviceRef.current = null;
-                return;
-            }
-
-            const service = await server.getPrimaryService(SERVICE_UUID);
-
-            // Stop data notifications
-            const dataChar = await service.getCharacteristic(DATA_CHAR_UUID);
-            await dataChar.stopNotifications();
-            dataChar.removeEventListener("characteristicvaluechanged", handleNotification);
-
-            // Stop accelerometer notifications if they exist
-            await releaseIMU();
-
-            // Stop battery notifications if they exist
-            if (batteryCharacteristicRef.current) {
-                try {
-                    await batteryCharacteristicRef.current.stopNotifications();
-                    batteryCharacteristicRef.current = null;
-                } catch (error) {
-                    console.log("Error stopping battery notifications:", error);
-                }
-            }
-
-            server.disconnect(); // Disconnect the device
+            const stream = bleRef.current;
+            bleRef.current = null;
+            imuCharRef.current = null;
+            if (!stream) return;
+            await stream.close();
             toast.message("Disconnected from device", {
                 action: {
                     label: "Reconnect",
@@ -1460,8 +1427,6 @@ const Connection: React.FC<ConnectionProps> = ({
                 },
             });
 
-
-            connectedDeviceRef.current = null; // Clear the global reference
         } catch (error) {
             console.log("Error during disconnection: " + (error instanceof Error ? error.message : error));
         }
@@ -1469,13 +1434,15 @@ const Connection: React.FC<ConnectionProps> = ({
 
     // Add cleanup on unmount
     useEffect(() => {
+        mountedRef.current = true;
         return () => {
+            mountedRef.current = false;
             stopRecording();
             if (disconnectIntervalRef.current) {
                 clearInterval(disconnectIntervalRef.current);
                 disconnectIntervalRef.current = null;
             }
-            if (connectedDeviceRef.current) {
+            if (bleRef.current) {
                 disconnect();
             }
         };
