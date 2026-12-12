@@ -17,6 +17,7 @@ const DataPass = () => {
   const [FFTConnected, setFFTConnected] = useState<boolean>(false); // Connection status
   const [RepForgeConnected, setRepForgeConnected] = useState<boolean>(false); // Connection status
   const [ECGConnected, setECGConnected] = useState<boolean>(false); // Connection status
+  const [accelAvailable, setAccelAvailable] = useState<boolean>(false); // NPG Lite Band accelerometer streaming
   const [isDisplay, setIsDisplay] = useState<boolean>(true); // Display state
   const [canvasCount, setCanvasCount] = useState<number>(1); // Number of canvases
   const [timeBase, setTimeBase] = useState<number>(4); // To track the current index to show
@@ -49,6 +50,11 @@ const DataPass = () => {
     }
     previousCounter.current = data[0]; // Update the previous counter with the current counter
   }, []);
+  // Accelerometer samples go to the Chords visualizer only; the other views
+  // have no accelerometer panel, so `updateAccel` is absent there.
+  const accelstream = useCallback((x: number, y: number, z: number) => {
+    canvasRef.current?.updateAccel?.(x, y, z);
+  }, []);
   return (
     <div className="flex flex-col h-screen m-0 p-0 bg-g ">
       <div className="bg-highlight">
@@ -67,6 +73,7 @@ const DataPass = () => {
           selectedChannels={selectedChannels}
           timeBase={timeBase}
           currentSamplingRate={currentSamplingRate}
+          accelEnabled={accelAvailable}
         />
       ) : FFTConnected ? (
         <FFT
@@ -114,6 +121,8 @@ const DataPass = () => {
         FFT={setFFTConnected}
         RepForge={setRepForgeConnected}
         ECG={setECGConnected}
+        Accel={setAccelAvailable}
+        accelstream={accelstream}
         selectedChannel={selectedChannel}
         setSelectedChannel={setSelectedChannel}
         selectedBits={selectedBits}

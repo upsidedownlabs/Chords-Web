@@ -87,6 +87,8 @@ interface ConnectionProps {
     currentSnapshot: number;
     Zoom: number;
     snapShotRef: React.RefObject<boolean[]>;
+    accelstream?: (x: number, y: number, z: number) => void; // NPG Lite Band accelerometer samples (raw int16)
+    Accel?: (isAvailable: boolean) => void; // whether the connected device streams accelerometer data
 }
 
 // Visualizers offered by the app switcher, in menu order.
@@ -124,7 +126,9 @@ const Connection: React.FC<ConnectionProps> = ({
     timeBase,
     setTimeBase,
     currentSamplingRate,
-    setCurrentSamplingRate
+    setCurrentSamplingRate,
+    accelstream,
+    Accel,
 }) => {
 
     // States and Refs for Connection & Recording
@@ -135,6 +139,10 @@ const Connection: React.FC<ConnectionProps> = ({
     const [RepForgeDeviceConnected, setRepForgeDeviceConnected] = useState<boolean>(false); // Track if RepForge view is active
     const [ECGDeviceConnected, setECGDeviceConnected] = useState<boolean>(false); // Track if ECG view is active
     const [isViewMenuOpen, setIsViewMenuOpen] = useState<boolean>(false); // App switcher popover
+    // NPG Lite Band (the device with an accelerometer): EMG only, so no FFT/ECG
+    // views and only the muscle filter.
+    const [isBand, setIsBand] = useState<boolean>(false);
+    const muscleFilterOnly = RepForgeDeviceConnected || isBand;
     const currentView: ViewId = FFTDeviceConnected ? 'fft' : RepForgeDeviceConnected ? 'repforge' : ECGDeviceConnected ? 'ecg' : 'chords';
     const isDeviceConnectedRef = useRef<boolean>(false); // Ref to track if the device is connected
     const isRecordingRef = useRef<boolean>(false); // Ref to track if the device is recording
@@ -203,6 +211,16 @@ const Connection: React.FC<ConnectionProps> = ({
     );
 
     const currentFileNameRef = useRef<string>("");
+    // NPG Lite Band: accelerometer rows of the current recording, saved to
+    // their own file (the accelerometer is not sampled with the channels).
+    const accelFileNameRef = useRef<string>("");
+    const accelBufferRef = useRef<number[][]>([]);
+    const ACCEL_FLUSH_SIZE = 100; // about once a second at 100 Hz
+    const ACCEL_COLUMNS = ["AccelX", "AccelY", "AccelZ"]; // raw int16 readings
+    // Optional name for the current recording, typed next to the end-time
+    // button; applied to the files when the recording stops.
+    const [recordingName, setRecordingName] = useState<string>("");
+    const recordingNameRef = useRef<string>("");
     const initialSelectedChannelsRef = useRef<any[]>([1]);
 
     // Buffer Management
@@ -555,16 +573,53 @@ const Connection: React.FC<ConnectionProps> = ({
         workerRef.current?.postMessage({ action: 'write', data, filename, canvasCount, selectChannel });
     };
 
+    const flushAccelBuffer = () => {
+        const rows = accelBufferRef.current;
+        const filename = accelFileNameRef.current;
+        if (rows.length === 0 || !filename) return;
+        accelBufferRef.current = [];
+        if (!workerRef.current) initializeWorker();
+        workerRef.current?.postMessage({ action: 'write', data: rows, filename, columns: ACCEL_COLUMNS });
+    };
+
+    // Rename the files of a recording in IndexedDB (they keep one shared
+    // collision suffix); resolves with the names they now have. Uses its own
+    // listener, not onmessage, so a download or delete started meanwhile
+    // (which replaces onmessage) cannot swallow the reply.
+    const renameRecording = (base: string, newBase: string, files: string[]) =>
+        new Promise<string[]>((resolve) => {
+            if (!workerRef.current) initializeWorker();
+            const worker = workerRef.current;
+            if (!worker) return resolve(files);
+            const onReply = (event: MessageEvent) => {
+                const reply = event.data;
+                if (reply.action !== 'renameRecording' || reply.base !== base) return;
+                worker.removeEventListener('message', onReply);
+                if (!reply.success) {
+                    toast.error(`Could not rename '${base}': ${reply.error}`);
+                    resolve(files);
+                } else {
+                    resolve(reply.renamed);
+                }
+            };
+            worker.addEventListener('message', onReply);
+            worker.postMessage({ action: 'renameRecording', base, newBase, files });
+        });
+
+    // Keep letters, digits, "-" and "_"; spaces become "_".
+    const sanitizeRecordingName = (name: string) =>
+        name.trim().replace(/\s+/g, "_").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 50);
+
     const saveAllDataAsZip = async () => {
         try {
             if (workerRef.current) {
                 workerRef.current.postMessage({ action: 'saveAsZip', canvasCount, selectedChannels });
 
                 workerRef.current.onmessage = async (event) => {
-                    const { zipBlob, error } = event.data;
+                    const { action, blob, error } = event.data;
 
-                    if (zipBlob) {
-                        saveAs(zipBlob, 'ChordsWeb.zip');
+                    if (action === 'saveAsZip' && blob) {
+                        saveAs(blob, 'ChordsWeb.zip');
                         toast.success("Data successfully downloaded as ZIP.");
                     } else if (error) {
                         console.warn(error);
@@ -1135,13 +1190,21 @@ const Connection: React.FC<ConnectionProps> = ({
     const SERVICE_UUID = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
     const DATA_CHAR_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a8";
     const CONTROL_CHAR_UUID = "0000ff01-0000-1000-8000-00805f9b34fb";
+    // NPG Lite Band: accelerometer (LIS3DH) notifications. Each notification
+    // holds one or more 7-byte records: 1 counter + int16 X, Y, Z (big-endian).
+    const IMU_CHAR_UUID = "5a153fa9-7be0-400c-8ef8-d84502b31c4d";
+    const IMU_SAMPLE_SIZE = 7;
+    // The characteristic and the listener added to it (kept so the same
+    // function can be removed on disconnect, from a later render).
+    const imuCharRef = useRef<{ char: any; handler: (event: Event) => void } | null>(null);
+    // Rates the filters have coefficients for. The band streams at 500 or
+    // 1000 sps; the rate is measured after connecting and snapped to one of these.
+    const BLE_RATES = [250, 500, 1000];
+    const measuredRateRef = useRef<number>(0);
 
     let prevSampleCounter: number | null = null;
     const samplesReceivedRef = useRef(0);
     let channelData: number[] = [];
-    const SINGLE_SAMPLE_LEN = 7; // Each sample is 7 bytes: 1 counter + 3 × 2-byte channels
-    const BLOCK_COUNT = 10; // 10 samples batched per notification
-    const NEW_PACKET_LEN = SINGLE_SAMPLE_LEN * BLOCK_COUNT; // 100 bytes
     interface BluetoothRemoteGATTCharacteristicExtended extends EventTarget {
         value?: DataView;
     }
@@ -1192,7 +1255,7 @@ const Connection: React.FC<ConnectionProps> = ({
             channelData.push(
                 notchFiltersRef.current[channel].process(
                     EXGFiltersRef.current[channel].process(
-                        onehighRef.current[channel].process(sample),
+                        onehighRef.current[channel].process(sample, appliedHPFiltersRef.current[channel] || 0),
                         appliedEXGFiltersRef.current[channel] || 0
                     ),
                     appliedFiltersRef.current[channel] || 0
@@ -1235,19 +1298,44 @@ const Connection: React.FC<ConnectionProps> = ({
 
         const config = deviceConfigRef.current;
         const value = target.value;
-        const newPacketLen = config.sampleLength * BLOCK_COUNT;
 
-        if (value.byteLength === newPacketLen) {
-            for (let i = 0; i < newPacketLen; i += config.sampleLength) {
-                const sampleBuffer = value.buffer.slice(i, i + config.sampleLength);
-                const sampleDataView = new DataView(sampleBuffer);
-                processSample(sampleDataView);
+        // NPG Lite sends 10 samples per notification, the NPG Lite Band 20:
+        // accept any whole number of samples.
+        if (value.byteLength > 0 && value.byteLength % config.sampleLength === 0) {
+            for (let i = 0; i < value.byteLength; i += config.sampleLength) {
+                processSample(new DataView(value.buffer, value.byteOffset + i, config.sampleLength));
             }
-        } else if (value.byteLength === config.sampleLength) {
-            processSample(new DataView(value.buffer));
         } else {
             console.log("Unexpected packet length: " + value.byteLength);
         }
+    }
+
+    function handleIMUNotification(event: Event): void {
+        const target = event.target as BluetoothRemoteGATTCharacteristicExtended;
+        const value = target.value;
+        if (!value) return;
+        const recording = isRecordingRef.current && accelFileNameRef.current !== "";
+        const count = Math.floor(value.byteLength / IMU_SAMPLE_SIZE);
+        for (let s = 0; s < count; s++) {
+            const b = s * IMU_SAMPLE_SIZE;
+            const x = value.getInt16(b + 1, false);
+            const y = value.getInt16(b + 3, false);
+            const z = value.getInt16(b + 5, false);
+            accelstream?.(x, y, z);
+            if (recording) accelBufferRef.current.push([value.getUint8(b), x, y, z]);
+        }
+        if (recording && accelBufferRef.current.length >= ACCEL_FLUSH_SIZE) flushAccelBuffer();
+    }
+
+    // (Re)build the BLE filters for a sampling rate. New instances, so no
+    // state computed with the old coefficients carries over.
+    function setupBleFilters(channelCount: number, rate: number): void {
+        notchFiltersRef.current = Array.from({ length: channelCount }, () => new Notch());
+        EXGFiltersRef.current = Array.from({ length: channelCount }, () => new EXGFilter());
+        onehighRef.current = Array.from({ length: channelCount }, () => new HighPassFilter());
+        onehighRef.current.forEach(filter => filter.setSamplingRate(rate));
+        notchFiltersRef.current.forEach(filter => filter.setbits(rate));
+        EXGFiltersRef.current.forEach(filter => filter.setbits("12", rate));
     }
     // Function to get battery icon based on level
     const getBatteryIcon = (level: number | null) => {
@@ -1306,14 +1394,8 @@ const Connection: React.FC<ConnectionProps> = ({
             const channelCount = deviceConfigRef.current.maxChannels;
             console.log("Initializing filters for", channelCount, "channels");
 
-            notchFiltersRef.current = Array.from({ length: channelCount }, () => new Notch());
-            EXGFiltersRef.current = Array.from({ length: channelCount }, () => new EXGFilter());
-            onehighRef.current = Array.from({ length: channelCount }, () => new HighPassFilter());
-
-            // Set filter parameters
-            onehighRef.current.forEach(filter => filter.setSamplingRate(500));
-            notchFiltersRef.current.forEach(filter => filter.setbits(500));
-            EXGFiltersRef.current.forEach(filter => filter.setbits("12", 500));
+            // Start at 500 sps; the real rate is measured once samples arrive.
+            setupBleFilters(channelCount, 500);
 
             const service = await server.getPrimaryService(SERVICE_UUID);
             const controlChar = await service.getCharacteristic(CONTROL_CHAR_UUID);
@@ -1347,6 +1429,19 @@ const Connection: React.FC<ConnectionProps> = ({
                 }
             }
 
+            // NPG Lite Band: stream the accelerometer too, if the device has one.
+            await releaseIMU(); // a subscription left from an earlier attempt
+            let hasAccel = false;
+            try {
+                const imuChar = await service.getCharacteristic(IMU_CHAR_UUID);
+                await imuChar.startNotifications();
+                imuChar.addEventListener("characteristicvaluechanged", handleIMUNotification);
+                imuCharRef.current = { char: imuChar, handler: handleIMUNotification };
+                hasAccel = true;
+            } catch {
+                imuCharRef.current = null; // NPG Lite (no accelerometer)
+            }
+
             const encoder = new TextEncoder();
             await controlChar.writeValue(encoder.encode("START"));
             await dataChar.startNotifications();
@@ -1374,6 +1469,9 @@ const Connection: React.FC<ConnectionProps> = ({
             setSelectedChannel(1);
             setCurrentSamplingRate(500);
             samplingrateref.current = 500;
+            measuredRateRef.current = 0;
+            Accel?.(hasAccel);
+            setIsBand(hasAccel);
 
             // Clear any existing interval
             if (disconnectIntervalRef.current) {
@@ -1390,6 +1488,20 @@ const Connection: React.FC<ConnectionProps> = ({
                         clearInterval(disconnectIntervalRef.current);
                         disconnectIntervalRef.current = null;
                     }
+                } else {
+                    // Measure the stream rate (the band runs at 500 or 1000 sps).
+                    // Switch only when two windows in a row agree, so one
+                    // short or bursty window never changes the filters.
+                    const perSec = samplesReceivedRef.current;
+                    const rate = BLE_RATES.reduce((best, r) =>
+                        Math.abs(Math.log(r / perSec)) < Math.abs(Math.log(best / perSec)) ? r : best);
+                    if (rate === measuredRateRef.current && rate !== samplingrateref.current) {
+                        samplingrateref.current = rate;
+                        setupBleFilters(deviceConfigRef.current.maxChannels, rate);
+                        setCurrentSamplingRate(rate);
+                        console.log(`BLE stream runs at ${rate} sps: filters set to ${rate} Hz`);
+                    }
+                    measuredRateRef.current = rate;
                 }
                 samplesReceivedRef.current = 0;
             }, 1000);
@@ -1398,7 +1510,21 @@ const Connection: React.FC<ConnectionProps> = ({
 
         } catch (error) {
             console.log("Error: " + (error instanceof Error ? error.message : error));
+            await releaseIMU(); // setup failed after subscribing to the accelerometer
             setIsfftLoading(false);
+        }
+    }
+
+    // Remove the accelerometer listener and stop its notifications.
+    async function releaseIMU(): Promise<void> {
+        const imu = imuCharRef.current;
+        if (!imu) return;
+        imuCharRef.current = null;
+        try {
+            imu.char.removeEventListener("characteristicvaluechanged", imu.handler);
+            await imu.char.stopNotifications();
+        } catch (error) {
+            console.log("Error stopping accelerometer notifications:", error);
         }
     }
 
@@ -1423,14 +1549,18 @@ const Connection: React.FC<ConnectionProps> = ({
             // (detected via the no-samples-received watchdog), and either
             // way stale state shouldn't carry into the next connection.
             isRecordingRef.current = false;
+            flushAccelBuffer(); // keep the accelerometer rows not yet written
+            accelFileNameRef.current = "";
             setIsDisplay(true);
             onPauseChange(true);
             setIsPauseState(false);
             setLeftArrowClickCount(0);
             SetCurrentSnapshot(0);
 
-            // Reset battery state
+            // Reset battery and accelerometer state
             setBatteryLevel(null);
+            Accel?.(false);
+            setIsBand(false);
             // Reset device configuration
             deviceConfigRef.current = defaultConfig;
             maxCanvasElementCountRef.current = 1;
@@ -1455,6 +1585,9 @@ const Connection: React.FC<ConnectionProps> = ({
             const dataChar = await service.getCharacteristic(DATA_CHAR_UUID);
             await dataChar.stopNotifications();
             dataChar.removeEventListener("characteristicvaluechanged", handleNotification);
+
+            // Stop accelerometer notifications if they exist
+            await releaseIMU();
 
             // Stop battery notifications if they exist
             if (batteryCharacteristicRef.current) {
@@ -1499,6 +1632,8 @@ const Connection: React.FC<ConnectionProps> = ({
     const appliedEXGFiltersRef = React.useRef<{ [key: number]: number }>({});
     const [, forceUpdate] = React.useReducer((x) => x + 1, 0);
     const [, forceEXGUpdate] = React.useReducer((x) => x + 1, 0);
+    const appliedHPFiltersRef = React.useRef<{ [key: number]: number }>({});
+    const [, forceHPFUpdate] = React.useReducer((x) => x + 1, 0);
 
     const removeEXGFilter = (channelIndex: number) => {
         delete appliedEXGFiltersRef.current[channelIndex]; // Remove the filter for the channel
@@ -1529,6 +1664,40 @@ const Connection: React.FC<ConnectionProps> = ({
         forceEXGUpdate(); // Trigger re-render
 
     };
+    // Band: start with the muscle filter on every channel when it connects.
+    useEffect(() => {
+        if (!isBand) return;
+        for (let i = 0; i < maxCanvasElementCountRef.current; i++) appliedEXGFiltersRef.current[i] = 4;
+    }, [isBand]);
+
+    const removeHPFilter = (channelIndex: number) => {
+        delete appliedHPFiltersRef.current[channelIndex]; // Remove the filter for the channel
+        forceHPFUpdate(); // Trigger re-render
+    };
+    // Function to turn the high-pass filter on for a channel
+    const handleHPFSelection = (channelIndex: number, value: number) => {
+        appliedHPFiltersRef.current[channelIndex] = value; // Update the filter for the channel
+        forceHPFUpdate(); // Trigger re-render
+    };
+    // Function to set the high-pass filter for all channels
+    const applyHPFToAllChannels = (channels: number[], value: number) => {
+        channels.forEach((channelIndex) => {
+            appliedHPFiltersRef.current[channelIndex] = value; // Set the filter for the channel
+        });
+        forceHPFUpdate(); // Trigger re-render
+    };
+    // Function to remove the high-pass filter for all channels
+    const removeHPFFromAllChannels = (channels: number[]) => {
+        channels.forEach((channelIndex) => {
+            delete appliedHPFiltersRef.current[channelIndex]; // Remove the filter for the channel
+        });
+        forceHPFUpdate(); // Trigger re-render
+    };
+    // High-pass filter is on for every channel by default when a device connects.
+    useEffect(() => {
+        if (!isDeviceConnected) return;
+        for (let i = 0; i < maxCanvasElementCountRef.current; i++) appliedHPFiltersRef.current[i] = 1;
+    }, [isDeviceConnected]);
     const removeNotchFilter = (channelIndex: number) => {
         delete appliedFiltersRef.current[channelIndex]; // Remove the filter for the channel
         forceUpdate(); // Trigger re-render
@@ -1629,7 +1798,7 @@ const Connection: React.FC<ConnectionProps> = ({
                                 channelData.push(
                                     notchFilters[channel].process(
                                         EXGFilters[channel].process(
-                                            pointoneFilter[channel].process(value),
+                                            pointoneFilter[channel].process(value, appliedHPFiltersRef.current[channel] || 0),
                                             appliedEXGFiltersRef.current[channel]
                                         ),
                                         appliedFiltersRef.current[channel]
@@ -1705,10 +1874,13 @@ const Connection: React.FC<ConnectionProps> = ({
             setRecordingElapsedTime(Date.now());
             setIsRecordButtonDisabled(true);
 
-            const filename = `ChordsWeb-${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-` +
-                `${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}.csv`;
+            const base = `ChordsWeb-${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-` +
+                `${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
 
-            currentFileNameRef.current = filename;
+            currentFileNameRef.current = `${base}.csv`;
+            // The band's accelerometer goes to its own file.
+            accelBufferRef.current = [];
+            accelFileNameRef.current = imuCharRef.current ? `${base}-Accel.csv` : "";
         }
     };
 
@@ -1737,8 +1909,23 @@ const Connection: React.FC<ConnectionProps> = ({
 
         recordingStartTimeRef.current = 0;
         existingRecordRef.current = undefined;
+
+        flushAccelBuffer();
+        const files = [currentFileNameRef.current, accelFileNameRef.current].filter(Boolean);
+        const base = currentFileNameRef.current.replace(/\.csv$/i, "");
+        accelFileNameRef.current = "";
+
+        // Name typed during the recording: it replaces the "ChordsWeb" prefix,
+        // the date and time stay (e.g. "Arm_test-20261211-154530.csv").
+        const name = sanitizeRecordingName(recordingNameRef.current);
+        recordingNameRef.current = "";
+        setRecordingName("");
+
         // Re-fetch datasets from IndexedDB after recording stops
         const fetchData = async () => {
+            if (name && base) {
+                await renameRecording(base, base.replace(/^ChordsWeb/, name), files);
+            }
             const data = await getFileCountFromIndexedDB();
             setDatasets(data); // Update datasets with the latest data
         };
@@ -1773,8 +1960,17 @@ const Connection: React.FC<ConnectionProps> = ({
         // filter chosen in one view doesn't silently keep applying in another.
         appliedFiltersRef.current = {};
         appliedEXGFiltersRef.current = {};
+        appliedHPFiltersRef.current = {};
         forceUpdate();
         forceEXGUpdate();
+
+        // High-pass filter stays on by default in every view.
+        applyHPFToAllChannels(Array.from({ length: maxCanvasElementCountRef.current }, (_, i) => i), 1);
+
+        if (isBand) {
+            // Band keeps its muscle filter preset in every view.
+            applyEXGFilterToAllChannels(Array.from({ length: maxCanvasElementCountRef.current }, (_, i) => i), 4);
+        }
 
         if (view === 'fft') {
             setSelectedChannel(1);
@@ -1948,6 +2144,28 @@ const Connection: React.FC<ConnectionProps> = ({
                                 </PopoverContent>
                             </Popover>
                         </div>
+                        <TooltipProvider>
+                            <Tooltip>
+                                <TooltipTrigger asChild>
+                                    <Input
+                                        type="text"
+                                        placeholder="File name"
+                                        aria-label="Recording file name (optional)"
+                                        value={recordingName}
+                                        maxLength={50}
+                                        onChange={(e) => {
+                                            setRecordingName(e.target.value);
+                                            recordingNameRef.current = e.target.value;
+                                        }}
+                                        onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+                                        className="h-9 w-36 rounded-xl"
+                                    />
+                                </TooltipTrigger>
+                                <TooltipContent>
+                                    <p>Optional: the recording is saved under this name when it stops</p>
+                                </TooltipContent>
+                            </Tooltip>
+                        </TooltipProvider>
                     </div>
                 )}
             </div>
@@ -2053,7 +2271,7 @@ const Connection: React.FC<ConnectionProps> = ({
                             </PopoverTrigger>
                             <PopoverContent className="w-72 p-1.5 mb-2">
                                 <div className="flex flex-col gap-0.5">
-                                    {VIEWS.map((view) => {
+                                    {VIEWS.filter((view) => !isBand || (view.id !== 'fft' && view.id !== 'ecg')).map((view) => {
                                         const Icon = view.icon;
                                         const isActive = view.id === currentView;
                                         return (
@@ -2276,7 +2494,7 @@ const Connection: React.FC<ConnectionProps> = ({
                                                 variant="outline"
                                                 size="sm"
                                                 onClick={() => applyEXGFilterToAllChannels(Array.from({ length: maxCanvasElementCountRef.current }, (_, i) => i), 4)}
-                                                className={`flex items-center justify-center px-3 py-2 select-none border-0 ${RepForgeDeviceConnected ? "rounded-xl rounded-l-none" : "rounded-none"}
+                                                className={`flex items-center justify-center px-3 py-2 select-none border-0 ${muscleFilterOnly ? "rounded-xl rounded-l-none" : "rounded-none"}
                         ${Object.keys(appliedEXGFiltersRef.current).length === maxCanvasElementCountRef.current && Object.values(appliedEXGFiltersRef.current).every((value) => value === 4)
                                                         ? "bg-green-700 hover:bg-white-500 text-white hover:text-white" // Disabled background
                                                         : "bg-white-500" // Active background
@@ -2284,8 +2502,8 @@ const Connection: React.FC<ConnectionProps> = ({
                                             >
                                                 <BicepsFlexed size={17} />
                                             </Button>
-                                            {/* Rep-Forge only offers the muscle (EMG) filter */}
-                                            {!RepForgeDeviceConnected && (
+                                            {/* Rep-Forge and the band only offer the muscle (EMG) filter */}
+                                            {!muscleFilterOnly && (
                                                 <>
                                                     <Button
                                                         variant="outline"
@@ -2364,6 +2582,33 @@ const Connection: React.FC<ConnectionProps> = ({
                                                 60Hz
                                             </Button>
                                         </div>
+                                        <div className="flex border border-input rounded-xl items-center mx-0 px-0">
+                                            <Button
+                                                variant="outline"
+                                                size="sm"
+                                                onClick={() => removeHPFFromAllChannels(Array.from({ length: maxCanvasElementCountRef.current }, (_, i) => i))}
+                                                className={`rounded-xl rounded-r-none border-0
+                                          ${Object.keys(appliedHPFiltersRef.current).length === 0
+                                                        ? "bg-red-700 hover:bg-white-500 hover:text-white text-white" // Disabled background
+                                                        : "bg-white-500" // Active background
+                                                    }`}
+                                            >
+                                                <CircleOff size={17} />
+                                            </Button>
+                                            <Button
+                                                variant="outline"
+                                                size="sm"
+                                                title="High-pass filter 0.1 Hz"
+                                                onClick={() => applyHPFToAllChannels(Array.from({ length: maxCanvasElementCountRef.current }, (_, i) => i), 1)}
+                                                className={`rounded-xl rounded-l-none border-0 whitespace-nowrap
+                                          ${Object.keys(appliedHPFiltersRef.current).length === maxCanvasElementCountRef.current && Object.values(appliedHPFiltersRef.current).every((value) => value === 1)
+                                                        ? "bg-green-700 hover:bg-white-500 text-white hover:text-white" // Disabled background
+                                                        : "bg-white-500" // Active background
+                                                    }`}
+                                            >
+                                                HPF
+                                            </Button>
+                                        </div>
                                     </div>
                                 </div>
                                 <div className="flex flex-col space-y-2">
@@ -2390,7 +2635,7 @@ const Connection: React.FC<ConnectionProps> = ({
                                                         variant="outline"
                                                         size="sm"
                                                         onClick={() => handleFrequencySelectionEXG(index, 4)}
-                                                        className={`flex items-center justify-center px-3 py-2 select-none border-0 ${RepForgeDeviceConnected ? "rounded-xl rounded-l-none" : "rounded-none"}
+                                                        className={`flex items-center justify-center px-3 py-2 select-none border-0 ${muscleFilterOnly ? "rounded-xl rounded-l-none" : "rounded-none"}
                                                         ${appliedEXGFiltersRef.current[index] === 4
                                                                 ? "bg-green-700 hover:bg-white-500 text-white hover:text-white" // Disabled background
                                                                 : "bg-white-500" // Active background
@@ -2398,8 +2643,8 @@ const Connection: React.FC<ConnectionProps> = ({
                                                     >
                                                         <BicepsFlexed size={17} />
                                                     </Button>
-                                                    {/* Rep-Forge only offers the muscle (EMG) filter */}
-                                                    {!RepForgeDeviceConnected && (
+                                                    {/* Rep-Forge and the band only offer the muscle (EMG) filter */}
+                                                    {!muscleFilterOnly && (
                                                         <>
                                                             <Button
                                                                 variant="outline"
@@ -2477,6 +2722,33 @@ const Connection: React.FC<ConnectionProps> = ({
                                                         }
                                                     >
                                                         60Hz
+                                                    </Button>
+                                                </div>
+                                                <div className="flex border border-input rounded-xl items-center mx-0 px-0">
+                                                    <Button
+                                                        variant="outline"
+                                                        size="sm"
+                                                        onClick={() => removeHPFilter(index)}
+                                                        className={`rounded-xl rounded-r-none border-0
+                                                        ${appliedHPFiltersRef.current[index] === undefined
+                                                                ? "bg-red-700 hover:bg-white-500 hover:text-white text-white" // Disabled background
+                                                                : "bg-white-500" // Active background
+                                                            }`}
+                                                    >
+                                                        <CircleOff size={17} />
+                                                    </Button>
+                                                    <Button
+                                                        variant="outline"
+                                                        size="sm"
+                                                        title="High-pass filter 0.1 Hz"
+                                                        onClick={() => handleHPFSelection(index, 1)}
+                                                        className={`rounded-xl rounded-l-none border-0 whitespace-nowrap
+                                                        ${appliedHPFiltersRef.current[index] === 1
+                                                                ? "bg-green-700 hover:bg-white-500 text-white hover:text-white" // Disabled background
+                                                                : "bg-white-500" // Active background
+                                                            }`}
+                                                    >
+                                                        HPF
                                                     </Button>
                                                 </div>
                                             </div>
@@ -2571,6 +2843,33 @@ const Connection: React.FC<ConnectionProps> = ({
                                                 60Hz
                                             </Button>
                                         </div>
+                                        <div className="flex border border-input rounded-xl items-center mx-0 px-0">
+                                            <Button
+                                                variant="outline"
+                                                size="sm"
+                                                onClick={() => removeHPFFromAllChannels(Array.from({ length: maxCanvasElementCountRef.current }, (_, i) => i))}
+                                                className={`rounded-xl rounded-r-none border-0
+                                          ${Object.keys(appliedHPFiltersRef.current).length === 0
+                                                        ? "bg-red-700 hover:bg-white-500 hover:text-white text-white" // Disabled background
+                                                        : "bg-white-500" // Active background
+                                                    }`}
+                                            >
+                                                <CircleOff size={17} />
+                                            </Button>
+                                            <Button
+                                                variant="outline"
+                                                size="sm"
+                                                title="High-pass filter 0.1 Hz"
+                                                onClick={() => applyHPFToAllChannels(Array.from({ length: maxCanvasElementCountRef.current }, (_, i) => i), 1)}
+                                                className={`rounded-xl rounded-l-none border-0 whitespace-nowrap
+                                          ${Object.keys(appliedHPFiltersRef.current).length === maxCanvasElementCountRef.current && Object.values(appliedHPFiltersRef.current).every((value) => value === 1)
+                                                        ? "bg-green-700 hover:bg-white-500 text-white hover:text-white" // Disabled background
+                                                        : "bg-white-500" // Active background
+                                                    }`}
+                                            >
+                                                HPF
+                                            </Button>
+                                        </div>
                                     </div>
                                 </div>
                                 <div className="flex flex-col space-y-2">
@@ -2646,6 +2945,33 @@ const Connection: React.FC<ConnectionProps> = ({
                                                         }
                                                     >
                                                         60Hz
+                                                    </Button>
+                                                </div>
+                                                <div className="flex border border-input rounded-xl items-center mx-0 px-0">
+                                                    <Button
+                                                        variant="outline"
+                                                        size="sm"
+                                                        onClick={() => removeHPFilter(index)}
+                                                        className={`rounded-xl rounded-r-none border-0
+                                                        ${appliedHPFiltersRef.current[index] === undefined
+                                                                ? "bg-red-700 hover:bg-white-500 hover:text-white text-white" // Disabled background
+                                                                : "bg-white-500" // Active background
+                                                            }`}
+                                                    >
+                                                        <CircleOff size={17} />
+                                                    </Button>
+                                                    <Button
+                                                        variant="outline"
+                                                        size="sm"
+                                                        title="High-pass filter 0.1 Hz"
+                                                        onClick={() => handleHPFSelection(index, 1)}
+                                                        className={`rounded-xl rounded-l-none border-0 whitespace-nowrap
+                                                        ${appliedHPFiltersRef.current[index] === 1
+                                                                ? "bg-green-700 hover:bg-white-500 text-white hover:text-white" // Disabled background
+                                                                : "bg-white-500" // Active background
+                                                            }`}
+                                                    >
+                                                        HPF
                                                     </Button>
                                                 </div>
                                             </div>
