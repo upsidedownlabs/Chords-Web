@@ -63,7 +63,7 @@ const Canvas = forwardRef(
 
         useLayoutEffect(() => {
             accelClock.current = new AccelClock();
-        }, [accelEnabled, currentSamplingRate]);
+        }, [accelEnabled]);
 
         const writePoint = (position: number, row?: number[]) => {
             linesRef.current.forEach((line, i) => line.setY(position, row?.[i] ?? NaN));

@@ -97,3 +97,21 @@ test("only five complete windows survive; resume inserts a break, not paused sam
     assert.equal(ready.some(Boolean), false);
     assert.equal(reset.at(1, 1), undefined);
 });
+
+test("a long outage is not evidence for a slower sensor or a reason to replay stale FIFO rows", () => {
+    const clock = new AccelClock();
+    clock.receive(burst(10), 0);
+    ticks(clock, 2);
+    assert.equal(clock.receive(burst(3), 4000), 9);
+    assert.deepEqual(ticks(clock, 12), [null, ...Array(10).fill(1 / 32768), 2 / 32768]);
+});
+
+test("signal rate changes do not reset the measured IMU rate or lose the pending batch", () => {
+    const clock = new AccelClock();
+    for (let ms = 0; ms <= 1000; ms += 100) {
+        clock.receive(burst(5), ms);
+        if (ms < 1000) ticks(clock, 100);
+    }
+    ticks(clock, 10);
+    assert.deepEqual(ticks(clock, 6, 500), [...Array(5).fill(1 / 32768), 2 / 32768]);
+});

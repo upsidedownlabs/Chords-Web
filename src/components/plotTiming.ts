@@ -14,14 +14,26 @@ export class AccelClock {
     private queue: (number[] | null)[] = [];
     private current: number[] | null = null;
     private remaining = 0;
+    private signalRate = 0;
     private rate = 100;
     private gap = false;
 
+    private lastArrival?: number;
     private start?: number;
     private count = 0;
 
     receive(rows: ImuRow[], now: number) {
         let dropped = 0;
+        // A notification outage is not an ODR measurement. Allow slow FIFO bursts.
+        if (this.lastArrival !== undefined && now - this.lastArrival > Math.max(1000, 2000 * rows.length / this.rate)) {
+            dropped = this.queue.filter(Boolean).length;
+            this.queue = [];
+            this.remaining = 0;
+            this.gap = true;
+            this.start = undefined;
+            this.count = 0;
+        }
+        this.lastArrival = now;
         if (this.start === undefined) this.start = now;
         else this.count += rows.length;
         const elapsed = now - this.start;
@@ -56,6 +68,10 @@ export class AccelClock {
     }
 
     tick(signalRate: number) {
+        if (signalRate !== this.signalRate) {
+            if (this.signalRate) this.remaining *= signalRate / this.signalRate;
+            this.signalRate = signalRate;
+        }
         if (this.gap) {
             this.gap = false;
             return null;
