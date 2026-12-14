@@ -1,15 +1,11 @@
-// Optional integration suite: npm install --no-save --package-lock=false fake-indexeddb@6
 // node --test tests/recording-worker.test.cjs
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const ts = require('typescript');
 const JSZip = require('jszip');
 const { readFileSync } = require('node:fs');
-let idb;
-try { idb = require('fake-indexeddb'); } catch (error) {
-    if (error.code !== 'MODULE_NOT_FOUND') throw error;
-}
-const integration = (name, fn) => test(name, { skip: !idb && 'requires fake-indexeddb@6', timeout: 5000 }, fn);
+const idb = require('fake-indexeddb');
+const integration = (name, fn) => test(name, { timeout: 5000 }, fn);
 
 function worker(indexedDB = new idb.IDBFactory()) {
     const { outputText } = ts.transpileModule(readFileSync('workers/indexedDBWorker.ts', 'utf8'), {

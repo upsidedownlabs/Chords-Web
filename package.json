@@ -1,8 +1,9 @@
 {
   "name": "chords-web",
-  "version": "2.7.1a",
+  "version": "2.7.2a",
   "private": true,
   "scripts": {
+    "test": "tsx --test \"tests/*.test.*\"",
     "dev": "next dev",
     "prebuild": "ts-node scripts/generateManifest.mjs",
     "build": "next build --webpack",
@@ -79,9 +80,11 @@
     "dotenv": "^17.4.2",
     "eslint": "^9.39.5",
     "eslint-config-next": "^16.3.3",
+    "fake-indexeddb": "^6.2.9",
     "postcss": "^8.5.26",
     "tailwindcss": "^3.4.1",
     "ts-node": "^10.9.2",
+    "tsx": "^4.23.16",
     "typescript": "^6.0.3"
   }
 }
