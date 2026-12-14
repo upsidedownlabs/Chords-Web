@@ -17,7 +17,7 @@ class Characteristic extends EventTarget {
 }
 
 // Exercise the component handlers without rendering the page or opening a device picker.
-function mount(storage = new Map()) {
+function mount(storage = new Map(), { serial, scheduleTimeout = setTimeout } = {}) {
     const source = readFileSync('src/components/Connection.tsx', 'utf8');
     const body = source.slice(0, source.indexOf('    const viewControls =')).replaceAll('import.meta.url', "'https://localhost/'");
     const compile = code => ts.transpileModule(code, { fileName: 'Connection.tsx', compilerOptions: {
@@ -32,7 +32,16 @@ function mount(storage = new Map()) {
         getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value),
     });
     const effects = [];
-    const hooks = { useState: value => [value, noop], useRef: current => ({ current }),
+    const states = [];
+    let stateIndex = 0;
+    const useState = initial => {
+        const index = stateIndex++;
+        if (index === states.length) states.push(initial);
+        return [states[index], value => {
+            states[index] = typeof value === 'function' ? value(states[index]) : value;
+        }];
+    };
+    const hooks = { useState, useRef: current => ({ current }),
         useCallback: fn => fn, useEffect: fn => effects.push(fn), useReducer: () => [0, noop] };
     const mocks = { ...hooks, default: hooks, useTheme: () => ({}), useRouter: noop,
         Notch: Filter, EXGFilter: Filter, HighPassFilter: Filter, jsx: noop,
@@ -59,17 +68,22 @@ function mount(storage = new Map()) {
     const device = { id: 'test-id', name: 'NPG', gatt: server };
     const bluetooth = { picks: 0, async requestDevice() { this.picks++; return device; } };
     const mod = {};
-    const code = compile(body + `return { connectBLE, disconnect, bleRef, IMU_CHAR_UUID, DATA_CHAR_UUID, CONTROL_CHAR_UUID, formatPortInfo,
+    const code = compile(body + `return { connectBLE, disconnect, reconnectAfterFlash, isLoading, isfftLoading, bleRef, IMU_CHAR_UUID, DATA_CHAR_UUID, CONTROL_CHAR_UUID, formatPortInfo,
         appliedEXGFiltersRef, appliedHPFiltersRef, appliedFiltersRef, removeHPFFromAllChannels,
         readData, readerRef, isDeviceConnectedRef, maxCanvasElementCountRef }; }; export default Connection;`);
-    const nav = { bluetooth };
-    new Function('exports', 'require', 'navigator', 'Worker', 'setInterval', 'performance', code)(mod,
+    const nav = { bluetooth, serial };
+    new Function('exports', 'require', 'navigator', 'Worker', 'setInterval', 'performance', 'setTimeout', code)(mod,
         id => id === './bleNotifications' ? ble : id === './bleRate' ? rate : mocks, nav,
-        class { postMessage() {} addEventListener() {} }, fn => { timers.push(fn); }, clock);
-    const ui = mod.default(new Proxy({ selectedChannels: [1], datastream: row => rows.push(row),
-        setCurrentSamplingRate: r => rates.push(r), setRatePending: v => pending.push(v) }, { get: (obj, k) => obj[k] ?? noop }));
+        class { postMessage() {} addEventListener() {} }, fn => { timers.push(fn); }, clock, scheduleTimeout);
+    const render = () => { stateIndex = 0; effects.length = 0; return mod.default(new Proxy({ selectedChannels: [1], datastream: row => rows.push(row),
+        setCurrentSamplingRate: r => rates.push(r), setRatePending: v => pending.push(v) }, { get: (obj, k) => obj[k] ?? noop })); };
+    const ui = render();
     const unmount = effects.find(fn => fn.toString().includes('mountedRef.current = true'))();
-    return { ui, bluetooth, server, device, unmount, clock, emit, rates, pending, errors, rows, timers, nav };
+    const loading = () => {
+        const { isLoading, isfftLoading } = render();
+        return { serial: isLoading, ble: isfftLoading };
+    };
+    return { ui, bluetooth, server, device, unmount, clock, emit, rates, pending, errors, rows, timers, nav, loading };
 }
 
 test('a pending stop blocks reconnect to the same server and double clicks open one picker', async () => {
@@ -104,6 +118,31 @@ test('unmount during GATT connect closes the late server and rejects stale recon
     assert.equal(server.connected, false);
     await ui.connectBLE();
     assert.equal(bluetooth.picks, 1);
+});
+
+test('post-flash serial reconnect clears its loading state while the BLE picker owns the connection', async () => {
+    let portOpens = 0;
+    let portLookups = 0;
+    const port = { getInfo: () => ({ usbProductId: 123 }), open: async () => { portOpens++; } };
+    const serial = { getPorts: async () => { portLookups++; return [port]; } };
+    const { ui, bluetooth, device, server, loading } = mount(new Map(), { serial, scheduleTimeout: queueMicrotask });
+    const picker = deferred();
+    bluetooth.requestDevice = () => picker.promise;
+
+    const connecting = ui.connectBLE();
+    assert.deepEqual(loading(), { serial: false, ble: true });
+    const reconnecting = ui.reconnectAfterFlash();
+    assert.deepEqual(loading(), { serial: true, ble: true });
+    await reconnecting;
+
+    assert.equal(portLookups, 1);
+    assert.equal(portOpens, 0);
+    assert.deepEqual(loading(), { serial: false, ble: true });
+    picker.resolve(device);
+    await connecting;
+    assert.equal(server.connects, 1);
+    assert.deepEqual(loading(), { serial: false, ble: false });
+    await ui.disconnect();
 });
 
 test('six-channel Band to three-channel Lite drops muscle, notch and unused HPF keys', async () => {

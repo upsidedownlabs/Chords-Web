@@ -1018,7 +1018,7 @@ const Connection: React.FC<ConnectionProps> = ({
                 if (flashedPort) {
                     // Give the new firmware a moment to boot before sending WHORU.
                     await new Promise((r) => setTimeout(r, 1000));
-                    await connectToDevice(flashedPort); // clears isLoading when done
+                    await connectToDevice(flashedPort);
                     return;
                 }
                 await new Promise((r) => setTimeout(r, 500));
@@ -1028,8 +1028,9 @@ const Connection: React.FC<ConnectionProps> = ({
             });
         } catch (error) {
             console.warn("Reconnect after flashing failed:", error);
+        } finally {
+            if (mountedRef.current) setIsLoading(false);
         }
-        setIsLoading(false);
     };
 
     const disconnectDevice = async (): Promise<void> => {
