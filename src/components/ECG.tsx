@@ -392,6 +392,13 @@ const ECG = forwardRef(
             if (lineRef.current) lineRef.current.color = getLineColor(selectedChannel, theme);
         }, [theme, selectedChannel, plotKey]);
 
+        const restoreLive = React.useCallback((line: WebglLine) => {
+            if (!frozenRef.current) return;
+            restoreLines([line], frozenRef.current);
+            frozenRef.current = null;
+            viewRef.current = null;
+        }, []);
+
         // Paused: snapshot 0 is the screen as it was when pausing; 1+ steps
         // back through completed sweeps. Back to 0 (or resuming, which resets
         // to 0) restores the frozen screen so the sweep carries on.
@@ -399,9 +406,7 @@ const ECG = forwardRef(
             const line = lineRef.current;
             if (!line) return;
             if (currentSnapshot === 0) {
-                if (frozenRef.current) restoreLines([line], frozenRef.current);
-                frozenRef.current = null;
-                viewRef.current = null;
+                restoreLive(line);
                 return;
             }
             const snap = historyRef.current[currentSnapshot - 1];
@@ -409,7 +414,7 @@ const ECG = forwardRef(
             if (!frozenRef.current) frozenRef.current = captureLines([line]);
             for (let p = 0; p < line.numPoints; p++) line.setY(p, snap.raw[p]);
             viewRef.current = snap;
-        }, [currentSnapshot, plotKey]);
+        }, [currentSnapshot, plotKey, restoreLive]);
 
         useEffect(() => {
             if (wglpRef.current) wglpRef.current.gScaleY = Zoom;
@@ -426,6 +431,8 @@ const ECG = forwardRef(
                     const value = data[selectedChannel];
                     if (!s || !line || !Number.isFinite(value)) return;
 
+                    // The stream may resume before React commits snapshot zero.
+                    restoreLive(line);
                     const pos = s.n % s.N;
                     s.raw[pos] = value;
                     s.peaks[pos] = 0;
@@ -478,7 +485,7 @@ const ECG = forwardRef(
                     s.n++;
                 },
             }),
-            [pauseRef, selectedChannel, snapShotRef]
+            [pauseRef, selectedChannel, snapShotRef, restoreLive]
         );
 
         // Render loop: WebGL trace + peak markers on a transparent overlay that

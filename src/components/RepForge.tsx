@@ -441,7 +441,6 @@ const RepForge = forwardRef(
         }, [Zoom]);
 
         // Screen at the moment of pausing: raw + envelope lines and bar values.
-
         const restoreFrozen = useCallback(() => {
             const frozen = frozenRef.current;
             if (!frozen) return;
@@ -459,7 +458,7 @@ const RepForge = forwardRef(
             if (!frozenRef.current) {
                 frozenRef.current = {
                     lines: captureLines(linesRefs.current.flat()),
-                bands: prevBandPowerData.current,
+                    bands: prevBandPowerData.current,
                 };
             }
             if (snapshot === 0) restoreFrozen();

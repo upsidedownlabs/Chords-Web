@@ -72,7 +72,8 @@ const bundle = buildSync({ bundle: true, write: false, stdin: {
                 const themed = inspect();
                 render(name); await frames();
                 const restored = inspect();
-                feed(260,1); await frames();
+                render(name,2); await frames();
+                feed(260,1); render(name); await frames();
                 const resumed = inspect();
                 return {width,live,rewind,resized,themed,restored,resumed};
             }, name);
