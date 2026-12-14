@@ -1,6 +1,7 @@
 "use client";
 
 import type { ImuRow } from "./plotTiming";
+import { DisplayPacer } from "./displayPacer";
 import Connection from "./Connection";
 import Steps from "./Steps";
 import React, { useState, useCallback, useLayoutEffect, useRef } from "react";
@@ -35,7 +36,15 @@ const DataPass = () => {
   const [currentSnapshot, SetCurrentSnapshot] = useState<number>(0); // Number of canvases
   const pauseRef = useRef<boolean>(true);
   const [selectedChannel, setSelectedChannel] = useState<number>(1);
+  const pacer = useRef(new DisplayPacer<number[]>());
+  const displayRate = useRef(0);
+  const paint = useCallback((row: number[]) => {
+    try { canvasRef.current?.updateData(row); }
+    catch (error) { console.warn('Plot update failed:', error); }
+  }, []);
   const handlePauseChange = (newPauseState: boolean) => {
+    if (!newPauseState && pauseRef.current) pacer.current.flush(paint);
+    pacer.current.reset();
     pauseRef.current = newPauseState;
   };
   const snapShotRef = useRef<boolean[]>(Array(6).fill(false));
@@ -44,6 +53,7 @@ const DataPass = () => {
   const startup = useRef<{ events: PendingPlotEvent[]; count: number }>({ events: [], count: 0 });
   const resetPendingPlot = useCallback(() => {
     startup.current = { events: [], count: 0 };
+    pacer.current.reset();
   }, []);
   const enqueue = useCallback((event: PendingPlotEvent) => {
     const queue = startup.current;
@@ -53,9 +63,28 @@ const DataPass = () => {
     queue.count += count;
   }, []);
   const datastream = useCallback((data: number[]) => {
-    if (canvasRef.current) canvasRef.current.updateData(data);
-    else enqueue({ signal: data });
-  }, [enqueue]);
+    if (!pauseRef.current) return;
+    if (!canvasRef.current) enqueue({ signal: data });
+    else pacer.current.push(data, performance.now(), displayRate.current, paint);
+  }, [enqueue, paint]);
+  useLayoutEffect(() => {
+    displayRate.current = currentSamplingRate;
+  }, [currentSamplingRate]);
+  const advanceFrame = useCallback((time: number) => {
+    if (pauseRef.current) pacer.current.frame(time, displayRate.current, paint);
+  }, [paint]);
+  useLayoutEffect(() => {
+    const clock = pacer.current;
+    // The primary view drains immediately before its WebGL draw. Only the
+    // other views need a separate frame callback.
+    if (isConnected || !(FFTConnected || ECGConnected || RepForgeConnected)) return () => clock.reset();
+    const advance = (time: number) => {
+      advanceFrame(time);
+      frame = requestAnimationFrame(advance);
+    };
+    let frame = requestAnimationFrame(advance);
+    return () => { cancelAnimationFrame(frame); clock.reset(); };
+  }, [isConnected, FFTConnected, ECGConnected, RepForgeConnected, advanceFrame]);
   const accelstream = useCallback((rows: ImuRow[]) => {
     if (canvasRef.current) canvasRef.current.updateAccel?.(rows);
     else enqueue({ motion: rows, arrival: performance.now() });
@@ -64,7 +93,8 @@ const DataPass = () => {
     const canvas = canvasRef.current;
     if (!isConnected || !canvas || currentSamplingRate <= 0) return;
     const { events } = startup.current;
-    resetPendingPlot();
+    if (!events.length) return;
+    startup.current = { events: [], count: 0 };
     let warned = false;
     for (const event of events) {
       try {
@@ -76,7 +106,7 @@ const DataPass = () => {
         warned = true;
       }
     }
-  }, [isConnected, currentSamplingRate, resetPendingPlot]);
+  }, [isConnected, currentSamplingRate]);
   return (
     <div className="flex flex-col h-screen m-0 p-0 bg-g ">
       <div className="bg-highlight">
@@ -84,6 +114,7 @@ const DataPass = () => {
       </div>
       {isConnected ? (
         <Canvas
+          advanceFrame={advanceFrame}
           pauseRef={pauseRef}
           Zoom={Zoom}
           snapShotRef={snapShotRef}

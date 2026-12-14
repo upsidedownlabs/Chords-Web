@@ -21,6 +21,7 @@ interface CanvasProps {
     timeBase?: number;
     currentSamplingRate: number;
     ratePending?: boolean;
+    advanceFrame?: (time: number) => void;
     Zoom: number;
     currentSnapshot: number;
     snapShotRef: React.MutableRefObject<boolean[]>;
@@ -56,6 +57,7 @@ const Canvas = forwardRef(
             timeBase = 4,
             currentSamplingRate,
             ratePending = false,
+            advanceFrame,
             Zoom,
             selectedChannels,
             currentSnapshot,
@@ -358,13 +360,14 @@ const Canvas = forwardRef(
                 accelClock.current = new AccelClock();
                 return;
             }
-            const animate = () => {
+            const animate = (time: number) => {
+                advanceFrame?.(time);
                 drawPlots();
                 frame = requestAnimationFrame(animate);
             };
             let frame = requestAnimationFrame(animate);
             return () => cancelAnimationFrame(frame);
-        }, [isDisplay, pauseRef]);
+        }, [isDisplay, pauseRef, advanceFrame]);
 
         const accelPalette = accelThemeColors[theme === "dark" ? "dark" : "light"];
         return (
