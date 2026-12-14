@@ -19,6 +19,12 @@ export class AccelClock {
     private remaining = 0;
     private signalRate = 0;
     private rate = 100;
+    private pace = 100;
+    private buffered = false;
+    private lastUnderrun?: number;
+    private firstWindow = true;
+    private signalTicks = 0;
+    private estimatedSignalRate = 0;
     private gap = false;
 
     private lastArrival?: number;
@@ -35,12 +41,17 @@ export class AccelClock {
             this.queue = [];
             this.remaining = 0;
             this.gap = true;
+            this.buffered = false;
+            this.lastUnderrun = undefined;
             this.start = undefined;
             this.count = 0;
         }
         if (this.start === undefined) {
             this.start = now;
             this.longestMs = 0;
+            this.firstWindow = true;
+            this.signalTicks = 0;
+            this.estimatedSignalRate = 0;
         } else {
             const interval = now - this.lastArrival!;
             if (interval > this.longestMs) {
@@ -52,22 +63,42 @@ export class AccelClock {
         this.lastArrival = now;
         const elapsed = now - this.start;
         const rest = elapsed - this.longestMs;
-        if (elapsed >= 1000 && rest > 0) {
-            const rate = nearestRate(this.count * 1000 / elapsed);
-            // A single late notification can mimic a lower ODR. Require the
-            // other intervals to support the same slowdown.
-            if (rate > this.rate || (rate < this.rate &&
-                nearestRate((this.count - this.longestRows) * 1000 / rest) === rate)) {
-                // Never replay an old backlog on a new time scale.
-                dropped = this.queue.filter(Boolean).length;
-                this.queue = [];
-                this.remaining = 0;
-                this.rate = rate;
-            }
-            this.start = now;
-            this.count = 0;
-            this.longestMs = 0;
+        // During BLE startup the provisional axis rate is not the sample
+        // clock. Measure the signal ticks spanning these same IMU arrivals.
+        if (elapsed >= (this.firstWindow ? 40 : 1000) && this.signalTicks) {
+            this.estimatedSignalRate = this.signalTicks * 1000 / elapsed;
         }
+        if (elapsed >= (this.firstWindow ? 40 : 1000) && rest > 0) {
+            const measured = this.count * 1000 / elapsed;
+            const nominal = nearestRate(measured);
+            const other = (this.count - this.longestRows) * 1000 / rest;
+            // Ignore a single late notification masquerading as a slowdown.
+            // Use the nominal band only for startup and ODR change detection;
+            // rounding the settled playback rate creates unbounded drift.
+            const consistent = nearestRate(other) === nominal && measured >= 0.95 * other;
+            if (consistent || nominal > nearestRate(this.rate)) {
+                if (nominal !== nearestRate(this.rate)) {
+                    this.lastUnderrun = undefined;
+                    this.buffered = false;
+                    if (!this.firstWindow) {
+                        // Never replay an old backlog on a new time scale.
+                        dropped = this.queue.filter(Boolean).length;
+                        this.queue = [];
+                        this.remaining = 0;
+                    }
+                }
+                this.rate = elapsed < 1000 ? nominal : measured;
+                if (this.rate !== nominal) this.buffered = true;
+            }
+            if (elapsed >= 1000) {
+                this.start = now;
+                this.count = 0;
+                this.signalTicks = 0;
+                this.firstWindow = false;
+                this.longestMs = 0;
+            }
+        }
+        this.pace = this.playbackRate();
         // The Band recorder documents an in-packet counter, not a shared EMG clock.
         rows.forEach(([counter, x, y, z], i) => {
             const delta = i ? (counter - rows[i - 1][0] + 256) % 256 : 1;
@@ -75,7 +106,7 @@ export class AccelClock {
             for (let j = 0; j < gaps; j++) this.queue.push(null);
             this.queue.push([scale(x), scale(y), scale(z)]);
         });
-        const limit = Math.max(32, Math.ceil(this.rate / 2));
+        const limit = Math.max(32, Math.ceil(nearestRate(this.rate) / 2));
         if (this.queue.length > limit) {
             dropped += this.queue.splice(0, this.queue.length - limit).filter(Boolean).length;
         }
@@ -86,7 +117,26 @@ export class AccelClock {
         return dropped;
     }
 
-    tick(signalRate: number) {
+    private playbackRate() {
+        if (!this.signalRate) return this.rate;
+        // Correct pre-arrival queue error over 500 ms around a 50 ms reserve.
+        // For regular streams only drain excess startup backlog (over 200 ms),
+        // leaving up to one signal tick of due rows for faster sensors.
+        const correction = this.buffered
+            ? 2 * (this.queue.length - Math.ceil(this.rate * 0.05))
+            : 5 * Math.max(0, this.queue.length - Math.floor(this.rate / this.signalRate));
+        return this.rate + Math.max(-this.rate * 0.15, Math.min(this.rate * 0.3, correction));
+    }
+
+    tick(signalRate: number, provisional = false) {
+        this.signalTicks++;
+        if (provisional) {
+            this.buffered = true;
+            // Prime the FIFO rather than drawing a short fragment at the
+            // provisional display rate and then running out of rows.
+            if (!this.estimatedSignalRate) return null;
+            signalRate = this.estimatedSignalRate;
+        }
         if (signalRate !== this.signalRate) {
             if (this.signalRate) this.remaining *= signalRate / this.signalRate;
             this.signalRate = signalRate;
@@ -95,12 +145,16 @@ export class AccelClock {
             this.gap = false;
             return null;
         }
-        // Integer phase avoids the extra tick from accumulating 0.1 ten times.
+        // Keep phase in signal-rate units so nominal integer rates stay exact.
         // Several IMU rows can be due at one signal tick. Display the latest
         // without drawing through a gap; recording retains the full batch.
         let crossedGap = false;
         while (this.remaining <= 0) {
             if (!this.queue.length) {
+                // One outage is not drift. Repeated underruns on distinct
+                // notifications are evidence that the clocks need headroom.
+                if (this.lastUnderrun !== undefined && this.lastUnderrun !== this.lastArrival) this.buffered = true;
+                this.lastUnderrun = this.lastArrival;
                 this.remaining = 0;
                 return null;
             }
@@ -108,7 +162,7 @@ export class AccelClock {
             if (this.current === null) crossedGap = true;
             this.remaining += signalRate;
         }
-        this.remaining -= this.rate;
+        this.remaining -= this.pace;
         return crossedGap ? null : this.current;
     }
 }
