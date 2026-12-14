@@ -208,3 +208,52 @@ integration('mixed sessions default to each file’s own channels for CSV and ZI
     assert.equal(await selected.blob.text(), 'Counter,Channel4,Channel2\n3,44,22');
     assert.equal((await send('saveDataByFilename', { filename: 'Single.csv', selectedChannels: [4] })).success, false);
 });
+
+// Synthetic legacy snapshots only: never open a browser database.
+async function legacyFixture(t, mutate) {
+    const factory = new idb.IDBFactory();
+    const send = worker(factory);
+    await send('write', { filename: 'A.csv', data: [[0, 10]] });
+    const db = await new Promise((resolve, reject) => {
+        const req = factory.open('ChordsRecordings');
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+    });
+    t.after(() => db.close());
+    await new Promise((resolve, reject) => {
+        const tx = db.transaction(['FileMetadata', 'DataChunks'], 'readwrite');
+        tx.oncomplete = resolve;
+        tx.onabort = () => reject(tx.error);
+        mutate(tx.objectStore('FileMetadata'), tx.objectStore('DataChunks'));
+    });
+    return { send, db };
+}
+
+for (const [problem, mutate] of [
+    ['extra chunk', (_, chunks) => chunks.add({ filename: 'A.csv', chunkIndex: 7, data: [[1, 11]] })],
+    ['missing chunk', (_, chunks) => chunks.delete(['A.csv', 0])],
+    ['wrong index', (_, chunks) => {
+        chunks.delete(['A.csv', 0]);
+        chunks.add({ filename: 'A.csv', chunkIndex: 1, data: [[0, 10]] });
+    }],
+    ['invalid value', (_, chunks) => chunks.put({ filename: 'A.csv', chunkIndex: 0, data: [[0, undefined]] })],
+    ['row mismatch', files => files.put({ filename: 'A.csv', totalRecords: 2, totalChunks: 1 })],
+]) {
+    integration(`normal CSV and ZIP refuse ${problem} without returning a blob`, async t => {
+        const { send } = await legacyFixture(t, mutate);
+        for (const action of ['saveDataByFilename', 'saveAsZip']) {
+            const reply = await send(action, { filename: 'A.csv' });
+            assert.equal(reply.success, false);
+            assert.match(reply.error, /A\.csv/);
+            assert.equal(reply.blob, undefined);
+        }
+    });
+}
+
+integration('ZIP refuses unlisted orphan chunks; healthy individual CSV remains available', async t => {
+    const { send } = await legacyFixture(t, (_, chunks) => {
+        chunks.add({ filename: 'B.csv', chunkIndex: 0, data: [[0, 20]] });
+    });
+    assert.equal((await send('saveAsZip')).success, false);
+    assert.equal((await send('saveDataByFilename', { filename: 'A.csv' })).success, true);
+});

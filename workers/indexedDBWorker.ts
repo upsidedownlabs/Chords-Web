@@ -172,17 +172,24 @@ const writeToIndexedDB = (db: IDBDatabase, data: number[][], filename: string, c
 // device/view cannot describe earlier sessions or accelerometer files.
 const readCSV = async (chunks: IDBObjectStore, metadata: FileMetadata, selectedChannels?: number[]) => {
     const { filename, columns, totalChunks, totalRecords } = metadata;
-    if (!totalRecords) throw new Error(`No data found for '${filename}'.`);
+    // Checking every expected key alone misses a trailing legacy write.
+    if (!Number.isSafeInteger(totalRecords) || totalRecords < 1 ||
+        await resultOf(chunks.index('byFilename').count(filename)) !== totalChunks) {
+        throw new Error(`Inconsistent recording '${filename}'. Try the read-only recovery export.`);
+    }
     const selection = columns ? undefined : selectedChannels;
     const parts: string[] = [];
     let count = 0;
     let width = columns?.length;
     for (let i = 0; i < totalChunks; i++) {
         const chunk = await resultOf(chunks.get([filename, i]));
-        if (!Array.isArray(chunk?.data)) throw new Error(`Incomplete data for '${filename}'.`);
+        if (!Array.isArray(chunk?.data) || !chunk.data.length) throw new Error(`Incomplete data for '${filename}'.`);
         const rows: string[] = [];
         for (const row of chunk.data) {
             if (!Array.isArray(row) || row.length < 2) throw new Error(`Invalid row in '${filename}'.`);
+            for (const value of row) {
+                if (!Number.isFinite(value)) throw new Error(`Invalid sample in '${filename}'.`);
+            }
             width ??= row.length - 1;
             if (row.length !== width + 1) throw new Error(`Inconsistent columns in '${filename}'.`);
             if (!count) {
@@ -215,11 +222,16 @@ const saveAllDataAsZip = async (db: IDBDatabase, selectedChannels?: number[]): P
     // The file list and every entry must share a snapshot, even across tabs.
     await recordingTransaction(db, 'readonly', async (files, chunks) => {
         const entries: FileMetadata[] = await resultOf(files.getAll());
-        if (!entries.length) throw new Error("No data available to download.");
         for (const entry of entries) {
             const csv = await readCSV(chunks, entry, selectedChannels);
             zip.folder(recordingFolderName(entry.filename))!.file(entry.filename, csv);
         }
+        // Once each named file passes its own count and key checks, the
+        // whole-store count also rules out recordings with no metadata.
+        if (await resultOf(chunks.count()) !== entries.reduce((sum, file) => sum + file.totalChunks, 0)) {
+            throw new Error('Recording chunks do not match the file list. Try the read-only recovery export.');
+        }
+        if (!entries.length) throw new Error("No data available to download.");
     });
     return zip.generateAsync({ type: "blob" });
 };
