@@ -41,6 +41,7 @@ const bundle = buildSync({ bundle: true, write: false, stdin: {
         pauseRef.current = true;
         for(let i=start; i<start+count; i++) ref.current.updateData([i%256, i+1]);
     };
+    window.sample = row => ref.current.updateData(row);
     window.beats = rate => {
         for (let i=0; i<rate*12; i++) ref.current.updateData([i%256, (i%rate===0) ? 1 : 0]);
     };
@@ -115,6 +116,21 @@ const bundle = buildSync({ bundle: true, write: false, stdin: {
                     return results;
                 });
                 console.log('BPM before/after time base',rates);
+                const interrupted = await page.evaluate(async () => {
+                    render('ECG',0,500); await frames();
+                    beats(500); await frames();
+                    const bpm = () => document.querySelector('span').textContent;
+                    const before = bpm();
+                    for (let i=6000; i<6650; i++) {
+                        if (i<6200 || i>=6250) sample([i%256, +(i%500===0)]);
+                    }
+                    await frames();
+                    const during = bpm();
+                    for (let i=6650; i<13000; i++) sample([i%256, +(i%500===0)]);
+                    await frames();
+                    return [before,during,bpm()];
+                });
+                assert.deepEqual(interrupted,['60','--','60']);
                 assert.ok(rates.every(bpm => bpm==='60'));
             }
             const sizes = await page.evaluate(async name => {

@@ -10,6 +10,7 @@ import { useTheme } from "next-themes";
 import { Heart } from "lucide-react";
 import { WebglPlot, ColorRGBA, WebglLine } from "webgl-plot";
 import { darkThemeColors, lightThemeColors } from "./Colors";
+import { SecondaryCounter } from "./secondaryCounter";
 import { captureLines, restoreLines, plotRate, type FrozenLines } from "./frozenPlot";
 
 interface ECGProps {
@@ -314,6 +315,7 @@ const makeState = (N: number, detector: PanTompkinsDetector) => ({
     winPeaks: new Uint8Array(N),
     n: 0,
     detector,
+    counter: new SecondaryCounter(),
     start: detector.sampleCount,
     lastBeat: -Infinity,
 });
@@ -356,6 +358,7 @@ const ECG = forwardRef(
             // A time-base change starts a new sweep, not a new heartbeat stream.
             if (previous && previous.detector.fs === fs && signalRef.current === selectedChannel) {
                 const next = makeState(N, previous.detector);
+                next.counter = previous.counter;
                 next.lastBeat = previous.lastBeat - previous.n;
                 stateRef.current = next;
             } else {
@@ -425,64 +428,75 @@ const ECG = forwardRef(
             () => ({
                 updateData(data: number[]) {
                     // pauseRef.current === false means paused.
-                    if (!pauseRef.current) return;
                     const s = stateRef.current;
+                    if (!pauseRef.current) return s?.counter.interrupt();
                     const line = lineRef.current;
                     const value = data[selectedChannel];
                     if (!s || !line || !Number.isFinite(value)) return;
 
                     // The stream may resume before React commits snapshot zero.
                     restoreLive(line);
-                    const pos = s.n % s.N;
-                    s.raw[pos] = value;
-                    s.peaks[pos] = 0;
-                    if (pos === 0) s.winPeaks.fill(0);
-                    s.winRaw[pos] = value;
-
-                    // Same sweep as the Chords visualizer.
-                    line.setY(pos, value);
-                    const clearPosition = (pos + Math.ceil(s.N / 100)) % s.N;
-                    if (clearPosition !== pos) {
-                        line.setY(clearPosition, NaN);
-                        s.peaks[clearPosition] = 0;
+                    const missing = s.counter.advance(data[0]);
+                    if (missing) {
+                        // Restart RR and filter history, not the sweep or its snapshots.
+                        s.detector = new PanTompkinsDetector(s.detector.fs);
+                        s.start = -(s.n + missing); // detector zero is the next real point
+                        s.lastBeat = -Infinity;
+                        setBpm(null);
                     }
+                    for (let i = 0; i <= missing; i++) {
+                        const point = i === missing ? value : NaN;
+                        const pos = s.n % s.N;
+                        s.raw[pos] = point;
+                        s.peaks[pos] = 0;
+                        if (pos === 0) s.winPeaks.fill(0);
+                        s.winRaw[pos] = point;
 
-                    // R-peak detection on the (ECG-filtered) displayed signal.
-                    const peak = s.detector.process(value);
-                    const rTime = peak === null ? null : peak - s.start;
-                    const regular = s.detector.rrCV() < RR_CV_THRESHOLD;
-                    if (rTime !== null && rTime >= 0 && regular && s.n - rTime < s.N) {
-                        s.peaks[rTime % s.N] = 1;
-                        // The peak is found a few samples late: it may belong to
-                        // the sweep that was just saved.
-                        const windowStart = s.n - pos;
-                        const last = historyRef.current[0];
-                        if (rTime >= windowStart) s.winPeaks[rTime % s.N] = 1;
-                        else if (last && rTime >= last.start) last.peaks[rTime % s.N] = 1;
-                        s.lastBeat = rTime;
-                        const b = s.detector.bpm;
-                        setBpm(b >= 30 && b <= 220 ? Math.round(b) : null);
-
-                        const heart = heartRef.current;
-                        if (heart) {
-                            heart.style.transform = "scale(1.35)";
-                            setTimeout(() => { heart.style.transform = "scale(1)"; }, 120);
+                        // Same sweep as the Chords visualizer.
+                        line.setY(pos, point);
+                        const clearPosition = (pos + Math.ceil(s.N / 100)) % s.N;
+                        if (clearPosition !== pos) {
+                            line.setY(clearPosition, NaN);
+                            s.peaks[clearPosition] = 0;
                         }
-                    }
 
-                    // Sweep complete: save it for stepping back while paused.
-                    if (pos === s.N - 1) {
-                        historyRef.current = [
-                            { start: s.n - pos, raw: s.winRaw.slice(), peaks: s.winPeaks.slice() },
-                            ...historyRef.current,
-                        ].slice(0, MAX_SNAPSHOTS);
-                        snapShotRef.current = Array.from(
-                            { length: NUM_SNAPSHOT_FLAGS },
-                            (_, i) => i < historyRef.current.length
-                        );
-                    }
+                        // R-peak detection on the (ECG-filtered) displayed signal.
+                        const peak = i === missing ? s.detector.process(value) : null;
+                        const rTime = peak === null ? null : peak - s.start;
+                        const regular = s.detector.rrCV() < RR_CV_THRESHOLD;
+                        if (rTime !== null && rTime >= 0 && regular && s.n - rTime < s.N) {
+                            s.peaks[rTime % s.N] = 1;
+                            // The peak is found a few samples late: it may belong to
+                            // the sweep that was just saved.
+                            const windowStart = s.n - pos;
+                            const last = historyRef.current[0];
+                            if (rTime >= windowStart) s.winPeaks[rTime % s.N] = 1;
+                            else if (last && rTime >= last.start) last.peaks[rTime % s.N] = 1;
+                            s.lastBeat = rTime;
+                            const b = s.detector.bpm;
+                            setBpm(b >= 30 && b <= 220 ? Math.round(b) : null);
 
-                    s.n++;
+                            const heart = heartRef.current;
+                            if (heart) {
+                                heart.style.transform = "scale(1.35)";
+                                setTimeout(() => { heart.style.transform = "scale(1)"; }, 120);
+                            }
+                        }
+
+                        // Sweep complete: save it for stepping back while paused.
+                        if (pos === s.N - 1) {
+                            historyRef.current = [
+                                { start: s.n - pos, raw: s.winRaw.slice(), peaks: s.winPeaks.slice() },
+                                ...historyRef.current,
+                            ].slice(0, MAX_SNAPSHOTS);
+                            snapShotRef.current = Array.from(
+                                { length: NUM_SNAPSHOT_FLAGS },
+                                (_, i) => i < historyRef.current.length
+                            );
+                        }
+
+                        s.n++;
+                    }
                 },
             }),
             [pauseRef, selectedChannel, snapShotRef, restoreLive]
