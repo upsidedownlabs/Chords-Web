@@ -60,3 +60,19 @@ for (const dropped of [false, true]) {
         assert.equal(data.stops, dropped ? 0 : 1);
     });
 }
+
+test('concurrent close callers share teardown until GATT disconnects', async () => {
+    const { stream, server } = session();
+    const data = new Characteristic();
+    const stop = Promise.withResolvers<void>();
+    data.stopNotifications = () => stop.promise;
+    await stream.subscribe(data, () => assert.fail('listener still attached'));
+    const first = stream.close();
+    data.notify();
+    const second = stream.close();
+    assert.equal(first, second);
+    assert.equal(server.connected, true);
+    stop.resolve();
+    await second;
+    assert.equal(server.connected, false);
+});

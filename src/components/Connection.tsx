@@ -105,6 +105,10 @@ const VIEWS: { id: ViewId; label: string; description: string; icon: React.Compo
 
 const MAX_RECORDING_MS = 24 * 60 * 60 * 1000; // recordings stop after 24 h at the latest
 
+// Web Bluetooth can reuse the same GATT server even across component remounts.
+let bleConnecting = false;
+let bleClosing: Promise<void> | null = null;
+
 const Connection: React.FC<ConnectionProps> = ({
     onPauseChange,
     datastream,
@@ -722,6 +726,7 @@ const Connection: React.FC<ConnectionProps> = ({
     // `knownPort`: a port this site already has permission for (e.g. the board
     // that was just flashed); used directly, without the port picker.
     const connectToDevice = async (knownPort?: SerialPort) => {
+        if (!mountedRef.current || bleConnecting || bleClosing || bleRef.current) return;
         try {
             if (portRef.current && portRef.current.readable) {
                 await disconnectDevice();
@@ -1228,13 +1233,14 @@ const Connection: React.FC<ConnectionProps> = ({
     };
 
     async function connectBLE(): Promise<void> {
+        if (!mountedRef.current || bleConnecting || bleClosing || isDeviceConnectedRef.current) return;
+        bleConnecting = true;
         let stream: BleNotifications | null = null;
         try {
             setIsfftLoading(true);
             const nav = navigator as any;
             if (!nav.bluetooth) {
                 console.log("Web Bluetooth API is not available in this browser.");
-                setIsfftLoading(false);
                 return;
             }
 
@@ -1246,13 +1252,13 @@ const Connection: React.FC<ConnectionProps> = ({
             if (!mountedRef.current) return;
 
             const server = await device.gatt?.connect();
-            if (!server) {
-                setIsfftLoading(false);
-                return;
-            }
+            if (!server) return;
 
             stream = new BleNotifications(server);
-            if (!mountedRef.current) return stream.close();
+            if (!mountedRef.current) {
+                await stream.close();
+                return;
+            }
             bleRef.current = stream;
 
             const service = await server.getPrimaryService(SERVICE_UUID);
@@ -1302,6 +1308,7 @@ const Connection: React.FC<ConnectionProps> = ({
                 }
             }
 
+            if (bleRef.current !== stream) return;
             const encoder = new TextEncoder();
             await controlChar.writeValue(encoder.encode("START"));
             await stream.subscribe(dataChar, handleNotification);
@@ -1325,7 +1332,6 @@ const Connection: React.FC<ConnectionProps> = ({
             setIsDisplay(true);
             setCanvasCount(1);
             isDeviceConnectedRef.current = true;
-            setIsfftLoading(false);
             setSelectedBitsValue(12);
             setSelectedBits(12);
             detectedBitsRef.current = 12;
@@ -1365,20 +1371,30 @@ const Connection: React.FC<ConnectionProps> = ({
                 imuCharRef.current = null;
                 setBatteryLevel(null);
                 await stream.close();
-                toast.error("BLE setup failed. Please reconnect the device.");
+                if (mountedRef.current) toast.error("BLE setup failed. Please reconnect the device.");
             }
             console.warn("BLE connection failed:", error);
-            setIsfftLoading(false);
+        } finally {
+            bleConnecting = false;
+            if (mountedRef.current && !bleClosing) setIsfftLoading(false);
         }
     }
 
     // Add the BATTERY_CHAR_UUID constant with your other UUIDs
     const BATTERY_CHAR_UUID = "f633d0ec-46b4-43c1-a39f-1ca06d0602e1"; // Battery characteristic UUID
 
-    // Update the disconnect function to handle battery characteristic
     async function disconnect(): Promise<void> {
-        stopRecording();
+        const stream = bleRef.current;
+        if (!stream) return bleClosing ?? undefined;
+        bleRef.current = null;
+        imuCharRef.current = null;
+        bleClosing = stream.close().finally(() => {
+            bleClosing = null;
+            if (mountedRef.current && !bleConnecting) setIsfftLoading(false);
+        });
         try {
+            if (mountedRef.current) setIsfftLoading(true);
+            stopRecording();
             isDeviceConnectedRef.current = false;
             setIsDeviceConnected(false); // Update connection state
             setFFTDeviceConnected(false);
@@ -1411,11 +1427,8 @@ const Connection: React.FC<ConnectionProps> = ({
                 disconnectIntervalRef.current = null;
             }
 
-            const stream = bleRef.current;
-            bleRef.current = null;
-            imuCharRef.current = null;
-            if (!stream) return;
-            await stream.close();
+            await bleClosing;
+            if (!mountedRef.current) return;
             toast.message("Disconnected from device", {
                 action: {
                     label: "Reconnect",

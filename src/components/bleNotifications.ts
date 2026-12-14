@@ -8,6 +8,7 @@ const change = 'characteristicvaluechanged';
 export class BleNotifications {
     private readonly listeners = new Map<Characteristic, EventListener>();
     private closed = false;
+    private closing?: Promise<void>;
 
     constructor(private readonly server: { connected: boolean; disconnect(): void }) {}
 
@@ -32,9 +33,12 @@ export class BleNotifications {
         char.addEventListener(change, handler);
     }
 
-    async close() {
-        if (this.closed) return;
+    close(): Promise<void> {
         this.closed = true;
+        return this.closing ??= this.teardown();
+    }
+
+    private async teardown() {
         // Detach synchronously, even when the device has already dropped.
         for (const [char, handler] of this.listeners) char.removeEventListener(change, handler);
         // GATT operations must run serially. One failure must not skip the rest.
