@@ -17,21 +17,26 @@ const bundle = buildSync({ bundle: true, write: false, stdin: {
     const plots = { FFT, ECG, RepForge };
     const ref = React.createRef(), pauseRef = {current:true}, snapShotRef = {current:[]};
     const root = createRoot(document.querySelector('div'));
+    const text = CanvasRenderingContext2D.prototype.fillText;
+    CanvasRenderingContext2D.prototype.fillText = function (value, ...args) {
+        if (/^\\d+\\.\\d{3}$/.test(value)) window.magnitude = Number(value);
+        return text.call(this, value, ...args);
+    };
     const update = WebglPlot.prototype.update;
     WebglPlot.prototype.update = function () {
         window.lines = this.linesData;
         window.drawWidth = this.webgl.canvas.width;
         return update.call(this);
     };
-    function Plot({name, snapshot, rate}) {
+    function Plot({name, snapshot, rate, seconds}) {
         window.changeTheme = useTheme().setTheme;
         const Component = plots[name];
-        return <Component ref={ref} currentSamplingRate={rate} timeBase={1} Zoom={1}
+        return <Component ref={ref} currentSamplingRate={rate} timeBase={seconds} Zoom={1}
             selectedChannels={[1]} selectedChannel={1} currentSnapshot={snapshot}
             pauseRef={pauseRef} snapShotRef={snapShotRef}/>;
     }
-    window.render = (name, snapshot=0, rate=125) => flushSync(() => root.render(
-        <ThemeProvider defaultTheme="light"><Plot {...{name,snapshot,rate}} /></ThemeProvider>));
+    window.render = (name, snapshot=0, rate=125, seconds=1) => flushSync(() => root.render(
+        <ThemeProvider defaultTheme="light"><Plot {...{name,snapshot,rate,seconds}} /></ThemeProvider>));
     window.feed = (start, count) => {
         pauseRef.current = true;
         for(let i=start; i<start+count; i++) ref.current.updateData([i%256, i+1]);
@@ -79,6 +84,20 @@ const bundle = buildSync({ bundle: true, write: false, stdin: {
                 assert.deepEqual(result.resumed.slice(0,5), [2,251,260,261,176]);
                 if(name==='RepForge') assert.equal(result.rewind[5], 1/16);
             } catch (err) { console.error(err.message); process.exitCode = 1; }
+            if (name === 'FFT') {
+                const magnitudes = await page.evaluate(async () => {
+                    const values = [];
+                    for (const rate of [256, 125.5, 500, 123]) {
+                        render('FFT',0,rate); await frames();
+                        window.magnitude = null;
+                        feed(0,Math.ceil(rate*5)); await frames();
+                        values.push(window.magnitude);
+                    }
+                    return values;
+                });
+                console.log('FFT magnitudes after rate changes', magnitudes);
+                assert.ok(magnitudes.every(value => value > 1));
+            }
             await page.close();
         }
     } finally { await browser.close(); }
