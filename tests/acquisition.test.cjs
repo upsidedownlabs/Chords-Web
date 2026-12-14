@@ -10,16 +10,16 @@ function mount(storage = new Map()) {
     } }).outputText;
     const source = readFileSync('src/components/Connection.tsx', 'utf8');
     const body = source.slice(0, source.indexOf('    const viewControls =')).replaceAll('import.meta.url', "'https://localhost/'");
-    const code = compile(body + `return { connectBLE, disconnect, DATA_CHAR_UUID, handleRecord,
+    const code = compile(body + `return { connectBLE, connectToDevice, disconnect, DATA_CHAR_UUID, handleRecord,
         samplingrateref, readerRef, readData, isDeviceConnectedRef, maxCanvasElementCountRef,
         detectedBitsRef, mountedRef }; }; export default Connection;`);
     const noop = () => {};
     const hooks = { useState: v => [v, noop], useRef: current => ({ current }), useEffect: noop,
         useCallback: fn => fn, useReducer: () => [0, noop] };
-    const mocks = { ...hooks, default: hooks, useTheme: () => ({}), useRouter: noop,
+    const mocks = { ...hooks, default: hooks, useTheme: () => ({}), useRouter: noop, jsx: noop, jsxs: noop,
         toast: { message: noop, error: assert.fail, success: noop } };
     const modules = {};
-    for (const name of ['bleRate.ts', 'bleNotifications.ts', 'filters.tsx']) {
+    for (const name of ['bleRate.ts', 'bleNotifications.ts', 'filters.tsx', 'boards.ts']) {
         const mod = modules['./' + name.split('.')[0]] = {};
         new Function('exports', 'localStorage', compile(readFileSync('src/components/' + name, 'utf8')))(mod, {
             getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v),
@@ -34,15 +34,17 @@ function mount(storage = new Map()) {
     const gatt = { connected: true, connect() { return this; }, disconnect: noop,
         getPrimaryService() { return this; },
         getCharacteristic(id) { return id === ui.DATA_CHAR_UUID ? data : new Characteristic(); } };
-    const nav = { bluetooth: { requestDevice: () => ({ id: 'A', name: 'NPG', gatt }) } };
+    const nav = { serial: { getPorts: () => [] }, wakeLock: { request: noop }, bluetooth: { requestDevice: () => ({ id: 'A', name: 'NPG', gatt }) } };
     const rows = [], saved = [], rates = [], mod = {};
     const clock = { time: 0, now() { return this.time; } };
     class Worker {
         addEventListener() {}
         postMessage(msg) { if (msg.action === 'write') saved.push(...msg.data); }
     }
-    new Function('exports', 'require', 'navigator', 'Worker', 'setInterval', 'performance', code)(mod,
-        id => modules[id] ?? mocks, nav, Worker, noop, clock);
+    new Function('exports', 'require', 'navigator', 'Worker', 'setInterval', 'performance', 'localStorage', 'setTimeout', 'console', code)(mod,
+        id => modules[id] ?? mocks, nav, Worker, noop, clock, {
+            getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v),
+        }, (fn, delay) => { if (delay <= 2000) fn(); }, { log: noop, warn: noop });
     const ui = mod.default(new Proxy({ selectedChannels: [1], datastream: row => rows.push(row),
         setCurrentSamplingRate: r => rates.push(r) }, { get: (obj, k) => obj[k] ?? noop }));
     ui.mountedRef.current = true;
@@ -119,4 +121,37 @@ test('serial watchdog follows a sustained change but not a later 50% loss', asyn
     await ui.readData();
     assert.equal(rows.length, 6000);
     assert.deepEqual(rates, [500]);
+});
+test('serial saves the actual VID/PID and keeps shared bridge profiles separate', async () => {
+    const info = { usbVendorId: 0x303a, usbProductId: 4097 };
+    const storage = new Map();
+    for (const [name, rate] of [['ESP32-S3', 250], ['NPG-LITE-6CH', 500]]) {
+        const { ui, rates } = mount(storage);
+        const commands = [];
+        let first = true;
+        const reader = { read() {
+            if (!first) return new Promise(() => {});
+            first = false;
+            return { value: new TextEncoder().encode(name + '\n') };
+        } };
+        await ui.connectToDevice({ getInfo: () => info, open: async () => {},
+            readable: { getReader: () => reader },
+            writable: { getWriter: () => ({ write: async bytes => commands.push(new TextDecoder().decode(bytes)) }) } });
+        assert.deepEqual(commands, ['WHORU\n', 'START\n']);
+        assert.deepEqual(rates, [rate]);
+        const devices = JSON.parse(storage.get('savedDevices'));
+        assert.ok(devices.some(d => d.deviceName === name && d.usbVendorId === info.usbVendorId && d.usbProductId === info.usbProductId), 'missing VID/PID');
+    }
+});
+test('an unrecognized legacy response never starts a stream with stale settings', async () => {
+    const { ui, rates } = mount();
+    const commands = [];
+    let closed = false;
+    const reader = { read: () => ({ done: true }), cancel: async () => {}, releaseLock() {} };
+    await ui.connectToDevice({ getInfo: () => ({ usbVendorId: 1, usbProductId: 1 }), open: async () => {},
+        close: async () => { closed = true; }, readable: { getReader: () => reader },
+        writable: { getWriter: () => ({ releaseLock() {}, write: async bytes => commands.push(new TextDecoder().decode(bytes)) }) } });
+    assert.deepEqual(commands, ['WHORU\n']);
+    assert.equal(closed, true);
+    assert.deepEqual(rates, []);
 });

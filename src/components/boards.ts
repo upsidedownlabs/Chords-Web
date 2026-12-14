@@ -221,3 +221,14 @@ export const BoardsList: ReadonlyArray<BoardConfig> = Object.freeze([
         sampling_rate: 250,
     }),
 ]);
+// WHORU supplies identity, not the active SPS. A shared USB bridge is
+// insufficient to infer a frame format, channel count or acquisition rate.
+export function boardProfile(name: string, info: SerialPortInfo) {
+    const matches = BoardsList.filter(board => board.chords_id.toLowerCase() === name.toLowerCase());
+    return matches.find(board => board.field_pid === info.usbProductId) ?? matches[0];
+}
+
+export function sameUsbPort(a: SerialPortInfo, b: SerialPortInfo): boolean {
+    return a.usbVendorId !== undefined && a.usbProductId !== undefined &&
+        a.usbVendorId === b.usbVendorId && a.usbProductId === b.usbProductId;
+}

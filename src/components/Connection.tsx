@@ -45,7 +45,7 @@ import {
     Filter as FilterIcon
 } from "lucide-react";
 
-import { BoardsList } from "./boards";
+import { BoardsList, boardProfile, sameUsbPort } from "./boards";
 import FirmwareUpdateDialog from "./FirmwareUpdateDialog";
 import { toast } from "@/lib/toast";
 import { saveAs } from "file-saver";
@@ -358,10 +358,9 @@ const Connection: React.FC<ConnectionProps> = ({
         // Ensure port info is available
         const portInfo = portRef.current?.getInfo();
         if (portInfo) {
-            const { usbVendorId, usbProductId } = portInfo;
             const deviceIndex = savedPorts.findIndex(
                 (saved: SavedDevice) =>
-                    saved.usbVendorId === usbVendorId && saved.usbProductId === usbProductId
+                    saved.deviceName === devicenameref.current && sameUsbPort(saved, portInfo)
             );
 
             if (deviceIndex !== -1) {
@@ -413,7 +412,7 @@ const Connection: React.FC<ConnectionProps> = ({
                 // Find the device by usbVendorId and usbProductId in savedPorts
                 const deviceIndex = savedPorts.findIndex(
                     (saved: SavedDevice) =>
-                        saved.deviceName === devicenameref.current
+                        saved.deviceName === devicenameref.current && sameUsbPort(saved, portInfo)
                 );
 
                 if (deviceIndex !== -1) {
@@ -462,7 +461,7 @@ const Connection: React.FC<ConnectionProps> = ({
 
                 if (portInfo) {
                     const deviceIndex = savedPorts.findIndex(
-                        (saved: SavedDevice) => saved.deviceName === devicenameref.current
+                        (saved: SavedDevice) => saved.deviceName === devicenameref.current && sameUsbPort(saved, portInfo)
                     );
 
                     if (deviceIndex !== -1) {
@@ -674,7 +673,7 @@ const Connection: React.FC<ConnectionProps> = ({
 
     const formatPortInfo = useCallback(
         (info: SerialPortInfo, deviceName: string, board?: (typeof BoardsList)[number]) => {
-            if (!info?.usbVendorId) {
+            if (!board && !info?.usbVendorId) {
                 return {
                     formattedInfo: "Port with no info",
                     adcResolution: null,
@@ -763,7 +762,7 @@ const Connection: React.FC<ConnectionProps> = ({
                 port = ports.find((p) => {
                     const info = p.getInfo();
                     return savedPorts.some(
-                        (saved: SavedDevice) => saved.usbProductId === info.usbProductId
+                        (saved: SavedDevice) => sameUsbPort(saved, info)
                     );
                 }) || null;
             }
@@ -777,24 +776,16 @@ const Connection: React.FC<ConnectionProps> = ({
                 const usbProductId = newPortInfo.usbProductId ?? 0;
 
                 const board = BoardsList.find((b) => b.field_pid === usbProductId);
-                baudRate = board ? board.baud_Rate : 0;
-                serialTimeout = board ? board.serial_timeout : 0;
+                baudRate = board?.baud_Rate ?? 230400;
+                serialTimeout = board?.serial_timeout ?? 2000;
                 await port.open({ baudRate });
                 setIsLoading(true);
             } else {
                 setIsLoading(true);
                 const info = port.getInfo();
                 const savedDevice = savedPorts.find(
-                    (saved: SavedDevice) => saved.usbProductId === info.usbProductId
+                    (saved: SavedDevice) => sameUsbPort(saved, info)
                 );
-
-                const deviceIndex = savedPorts.findIndex(
-                    (saved: SavedDevice) => saved.usbProductId === info.usbProductId
-                );
-
-                if (deviceIndex !== -1) {
-                    const savedChannels = savedPorts[deviceIndex].selectedChannels;
-                }
 
                 // Not saved yet (e.g. a just-flashed board): use its board config.
                 const pidBoard = BoardsList.find((b) => b.field_pid === info.usbProductId);
@@ -871,16 +862,9 @@ const Connection: React.FC<ConnectionProps> = ({
                     const currentPortInfo = port.getInfo();
                     const usbProductId = currentPortInfo.usbProductId ?? 0;
 
-                    // WHORU is the source of truth. The USB PID is only a fallback
-                    // for firmware that doesn't answer WHORU correctly.
-                    const whoruBoard = whoruName
-                        ? BoardsList.find((b) => b.chords_id.toLowerCase() === whoruName.toLowerCase())
-                        : undefined;
-                    const pidBoard = BoardsList.find((b) => b.field_pid === usbProductId);
-                    const board = whoruBoard ?? pidBoard;
-                    const isOutdatedFirmware = !whoruBoard && !!pidBoard;
-
-                    if (isOutdatedFirmware) {
+                    // Legacy WHORU reports identity only, not the active rate.
+                    const board = boardProfile(whoruName, currentPortInfo);
+                    if (!board) {
                         // No (valid) firmware: don't start streaming or open the
                         // visualiser. Release the port for the flasher and go
                         // straight to the update popup.
@@ -890,6 +874,11 @@ const Connection: React.FC<ConnectionProps> = ({
                         writerRef.current?.releaseLock();
                         writerRef.current = null;
                         await port.close().catch(() => { });
+                        if (!BoardsList.some(b => b.field_pid === usbProductId)) {
+                            toast.message('Unrecognized board. Check the Chords firmware before reconnecting.');
+                            setIsLoading(false);
+                            return;
+                        }
                         firmwarePortRef.current = port;
                         setFirmwarePid(usbProductId);
                         setFirmwareDialogKey((k) => k + 1);
@@ -898,37 +887,23 @@ const Connection: React.FC<ConnectionProps> = ({
                         return;
                     }
 
-                    const extractedName = whoruBoard?.chords_id ?? pidBoard?.chords_id ?? (whoruName || "Unknown Device");
+                    const extractedName = board.chords_id;
                     devicenameref.current = extractedName;
-
-                    if (whoruBoard && pidBoard && !BoardsList.some((b) => b.chords_id === whoruBoard.chords_id && b.field_pid === usbProductId)) {
-                        console.warn(`WHORU reported ${whoruBoard.chords_id} but USB PID ${usbProductId} doesn't match it; using WHORU.`);
-                    }
-
-                    // Match on name AND USB ID: boards can share a name
-                    // (UNO R4 Minima and WiFi are both "UNO-R4").
-                    const existingDeviceIndex = savedPorts.findIndex(
-                        (saved: SavedDevice) =>
-                            saved.deviceName === extractedName &&
-                            saved.usbProductId === (currentPortInfo.usbProductId ?? 0)
-                    );
-
-                    if (existingDeviceIndex !== -1) {
-                        const lastSelectedChannels = savedPorts?.selectedChannels || [1];
-                        setSelectedChannels(lastSelectedChannels);
-                    } else {
+                    const saved = savedPorts.find((entry: SavedDevice) =>
+                        entry.deviceName === extractedName && sameUsbPort(entry, currentPortInfo));
+                    if (saved) {
+                        setSelectedChannels(saved.selectedChannels || [1]);
+                    } else if (currentPortInfo.usbVendorId !== undefined && currentPortInfo.usbProductId !== undefined) {
                         savedPorts.push({
                             deviceName: extractedName,
-                            usbProductId: currentPortInfo.usbProductId ?? 0,
+                            usbVendorId: currentPortInfo.usbVendorId,
+                            usbProductId: currentPortInfo.usbProductId,
                             baudRate,
                             serialTimeout,
                             selectedChannels,
                         });
-                        const lastSelectedChannels = savedPorts?.selectedChannels || [1];
-                        setSelectedChannels(lastSelectedChannels);
+                        localStorage.setItem('savedDevices', JSON.stringify(savedPorts));
                     }
-
-                    localStorage.setItem('savedDevices', JSON.stringify(savedPorts));
 
                     const { formattedInfo, adcResolution, channelCount, baudRate: extractedBaudRate, serialTimeout: extractedSerialTimeout } = formatPortInfo(currentPortInfo, extractedName, board);
 
@@ -966,10 +941,10 @@ const Connection: React.FC<ConnectionProps> = ({
                         });
                     }, 2000);
                 } else {
-                    console.warn("Writable stream not available");
+                    throw new Error("Writable stream not available");
                 }
             } else {
-                console.warn("Readable stream not available");
+                throw new Error("Readable stream not available");
             }
             setIsSerial(true);
 
