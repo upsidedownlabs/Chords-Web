@@ -56,6 +56,12 @@ async function run() {
         page.on('pageerror', error => { console.error(error); process.exitCode = 1; });
         await page.route('http://localhost/**', route => route.fulfill({ contentType: 'text/html', body: '<style>main,div{height:200px}</style><div></div>' }));
         await page.goto('http://localhost/');
+        const sweep = await build({ bundle: true, write: false, minify: true, entryPoints: ['tests/canvas.browser.tsx'] });
+        await page.addScriptTag({ content: sweep.outputFiles[0].text });
+        await page.waitForFunction(() => document.title !== '');
+        assert.equal(await page.title(), 'PASS');
+        console.log('PASS: provisional scale, rate lock, wrap gap, pause, resize, zoom, theme and history');
+        await page.reload();
         await page.addScriptTag({ content: bundle.outputFiles[0].text });
         for (const first of [0.5, -0.5]) {
             await page.evaluate(() => {

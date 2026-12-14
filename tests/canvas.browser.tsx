@@ -12,7 +12,7 @@ const root = createRoot(document.body.appendChild(document.createElement("div"))
 const pauseRef = { current: true };
 const snapShotRef = { current: Array(6).fill(false) };
 const ref = React.createRef<{ updateData(row: number[]): void }>();
-const channels = [1];
+let channels = [1];
 const render = (rate: number, pending: boolean, snapshot = 0, zoom = 1) => flushSync(() => {
     root.render(<ThemeProvider defaultTheme="light">
         <Canvas ref={ref} pauseRef={pauseRef} snapShotRef={snapShotRef}
@@ -40,7 +40,15 @@ async function probe() {
     render(512, true);
     check(line().webglNumPoints === 2048, "cached rate during revalidation");
     render(125, true);
-    for (let i = 0; i < 2050; i++) ref.current!.updateData([i % 256, i === 500 ? -1 : 0.5]);
+    ref.current!.updateData([0, 0.5]);
+    await nextFrame();
+    // A single point has no line segment. Read back the actual WebGL marker.
+    const gl = original!.getContext("webgl")!;
+    const pixel = new Uint8Array(4);
+    plot!.update();
+    gl.readPixels(0, Math.floor(original!.height * 0.75), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+    check(pixel[3] > 0, "first sample marker pixel");
+    for (let i = 1; i < 2050; i++) ref.current!.updateData([i % 256, i === 500 ? -1 : 0.5]);
     check(line().webglNumPoints === 2050 && line().getY(500) === -1, "provisional peak");
     check(Math.abs(line().getX(1025) * line().scaleX + line().offsetX) < 1e-6, "squeezed X scale");
     check(line().getY(0) === 0.5 && line().getY(2049) === 0.5, "both edges retained");
@@ -77,6 +85,21 @@ async function probe() {
     check(line().webglNumPoints <= 24000, "bounded if detection never resolves");
     render(1000, false);
     check(line().getY(999) === 0.75 && snapShotRef.current[4], "five windows after timeout");
+    for (const rate of [333, 512, 1000]) {
+        // Start a new trace, preview after 600 ms, then lock near two seconds.
+        channels = [channels[0] === 1 ? 2 : 1];
+        render(125, true);
+        for (let i = 0; i < 4 * rate; i++) {
+            if (i === Math.ceil(0.6 * rate)) render(rate, true);
+            if (i === 2 * rate) render(rate, false);
+            const y = i === 0 ? -0.5 : 0.5;
+            ref.current!.updateData([i % 256, y, y]);
+            check(line().getY(0) === -0.5, `no early wrap at ${rate} SPS`);
+        }
+        check(line().webglNumPoints === 4 * rate && snapShotRef.current[0], `four-second snapshot at ${rate} SPS`);
+        ref.current!.updateData([(4 * rate) % 256, 0.25, 0.25]);
+        check(line().getY(0) === 0.25 && Number.isNaN(line().getY(1)), `wrap at ${rate} SPS`);
+    }
     document.title = "PASS";
 }
 probe().catch(error => { document.title = String(error); });
