@@ -4,17 +4,18 @@ const { readFileSync } = require('node:fs');
 const ts = require('typescript');
 
 // Run the actual handlers and filters against a controlled transport clock.
-function mount(storage = new Map()) {
+function mount(storage = new Map(), connected = false) {
     const compile = source => ts.transpileModule(source, { fileName: 'Connection.tsx', compilerOptions: {
         jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
     } }).outputText;
     const source = readFileSync('src/components/Connection.tsx', 'utf8');
     const body = source.slice(0, source.indexOf('    const viewControls =')).replaceAll('import.meta.url', "'https://localhost/'");
-    const code = compile(body + `return { connectBLE, connectToDevice, disconnect, DATA_CHAR_UUID, handleRecord,
+    const code = compile(body + `return { switchToView, connectBLE, connectToDevice, disconnect, DATA_CHAR_UUID, handleRecord,
         samplingrateref, readerRef, readData, isDeviceConnectedRef, maxCanvasElementCountRef,
         detectedBitsRef, mountedRef }; }; export default Connection;`);
     const noop = () => {};
-    const hooks = { useState: v => [v, noop], useRef: current => ({ current }), useEffect: noop,
+    let state = 0;
+    const hooks = { useState: v => [state++ === 0 ? connected : v, noop], useRef: current => ({ current }), useEffect: noop,
         useCallback: fn => fn, useReducer: () => [0, noop] };
     const mocks = { ...hooks, default: hooks, useTheme: () => ({}), useRouter: noop, jsx: noop, jsxs: noop,
         toast: { message: noop, error: assert.fail, success: noop } };
@@ -35,7 +36,7 @@ function mount(storage = new Map()) {
         getPrimaryService() { return this; },
         getCharacteristic(id) { return id === ui.DATA_CHAR_UUID ? data : new Characteristic(); } };
     const nav = { serial: { getPorts: () => [] }, wakeLock: { request: noop }, bluetooth: { requestDevice: () => ({ id: 'A', name: 'NPG', gatt }) } };
-    const rows = [], saved = [], rates = [], mod = {};
+    const rows = [], saved = [], rates = [], fft = [], mod = {};
     const clock = { time: 0, now() { return this.time; } };
     class Worker {
         addEventListener() {}
@@ -45,7 +46,7 @@ function mount(storage = new Map()) {
         id => modules[id] ?? mocks, nav, Worker, noop, clock, {
             getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v),
         }, (fn, delay) => { if (delay <= 2000) fn(); }, { log: noop, warn: noop });
-    const ui = mod.default(new Proxy({ selectedChannels: [1], datastream: row => rows.push(row),
+    const ui = mod.default(new Proxy({ selectedChannels: [1], FFT: v => fft.push(v), datastream: row => rows.push(row),
         setCurrentSamplingRate: r => rates.push(r) }, { get: (obj, k) => obj[k] ?? noop }));
     ui.mountedRef.current = true;
     let counter = 0;
@@ -59,7 +60,7 @@ function mount(storage = new Map()) {
         }
         data.dispatchEvent(new Event('characteristicvaluechanged'));
     }
-    return { ui, clock, emit, rates, rows, saved };
+    return { ui, clock, emit, rates, rows, saved, fft };
 }
 
 test('startup recording stays raw through lock while live filters start on confirmation', async () => {
@@ -154,4 +155,12 @@ test('an unrecognized legacy response never starts a stream with stale settings'
     assert.deepEqual(commands, ['WHORU\n']);
     assert.equal(closed, true);
     assert.deepEqual(rates, []);
+});
+test('analysis views cannot consume a provisional display rate', () => {
+    const { ui, fft } = mount(new Map(), true);
+    ui.switchToView('fft');
+    assert.deepEqual(fft, []);
+    ui.samplingrateref.current = 125; // Actual 125 SPS is valid once confirmed.
+    ui.switchToView('fft');
+    assert.deepEqual(fft, [true]);
 });

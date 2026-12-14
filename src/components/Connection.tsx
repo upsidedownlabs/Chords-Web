@@ -1714,6 +1714,10 @@ const Connection: React.FC<ConnectionProps> = ({
     const switchToView = (view: ViewId) => {
         if (!isDeviceConnected) return;
 
+        if (view !== 'chords' && !samplingrateref.current) {
+            toast.message('Waiting for a confirmed sample rate. Try again when the SPS is shown.');
+            return;
+        }
         Connection(view === 'chords');
         FFT(view === 'fft');
         RepForge(view === 'repforge');
