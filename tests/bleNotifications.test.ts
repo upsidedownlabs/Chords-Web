@@ -64,7 +64,8 @@ for (const dropped of [false, true]) {
 test('concurrent close callers share teardown until GATT disconnects', async () => {
     const { stream, server } = session();
     const data = new Characteristic();
-    const stop = Promise.withResolvers<void>();
+    let release!: () => void;
+    const stop = { promise: new Promise<void>(resolve => { release = resolve; }) };
     data.stopNotifications = () => stop.promise;
     await stream.subscribe(data, () => assert.fail('listener still attached'));
     const first = stream.close();
@@ -72,7 +73,7 @@ test('concurrent close callers share teardown until GATT disconnects', async () 
     const second = stream.close();
     assert.equal(first, second);
     assert.equal(server.connected, true);
-    stop.resolve();
+    release();
     await second;
     assert.equal(server.connected, false);
 });

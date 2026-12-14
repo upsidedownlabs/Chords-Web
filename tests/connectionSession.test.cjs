@@ -4,6 +4,11 @@ const { readFileSync } = require('node:fs');
 const ts = require('typescript');
 
 const noop = () => {};
+function deferred() {
+    let resolve;
+    const promise = new Promise(done => { resolve = done; });
+    return { promise, resolve };
+}
 class Filter { setbits() {} setSamplingRate() {} }
 class Characteristic extends EventTarget {
     async writeValue() {}
@@ -52,7 +57,7 @@ function mount() {
 
 test('a pending stop blocks reconnect to the same server and double clicks open one picker', async () => {
     const { ui, bluetooth, server } = mount();
-    const stop = Promise.withResolvers();
+    const stop = deferred();
     await ui.connectBLE();
     const extra = new Characteristic();
     extra.stopNotifications = () => stop.promise;
@@ -71,7 +76,7 @@ test('a pending stop blocks reconnect to the same server and double clicks open 
 
 test('unmount during GATT connect closes the late server and rejects stale reconnect clicks', async () => {
     const { ui, server, bluetooth, unmount } = mount();
-    const pending = Promise.withResolvers();
+    const pending = deferred();
     server.connect = () => pending.promise;
     const setup = ui.connectBLE();
     await Promise.resolve();

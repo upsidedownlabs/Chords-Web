@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { AccelClock, decodeImu, Sweep } from "../src/components/plotTiming.ts";
+import timing from "./plotTiming.cjs";
+const { AccelClock, decodeImu, Sweep } = timing;
 
 test("IMU keeps signed big-endian rows, offsets and counters, flags truncated tails", () => {
     const bytes = Uint8Array.of(42, 255, 128, 0, 127, 255, 255, 255, 0, 0, 1, 0, 2, 0, 3, 99);

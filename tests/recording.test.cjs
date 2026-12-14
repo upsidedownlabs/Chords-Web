@@ -40,7 +40,7 @@ function mount() {
     }
     const mod = {};
     new Function('exports', 'require', 'Worker', outputText)(mod,
-        id => id === './plotTiming' ? require('../src/components/plotTiming.ts') : mocks, Worker);
+        id => id === './plotTiming' ? require('./plotTiming.cjs') : mocks, Worker);
     function render() {
         index = 0;
         return mod.default(new Proxy({ selectedChannels: [1] }, { get: (obj, k) => obj[k] ?? noop }));
