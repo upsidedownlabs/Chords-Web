@@ -117,16 +117,40 @@ integration('aborted append rolls back rows, reports failure and permits a later
     assert.equal(await file.blob.text(), 'Counter,Channel1\n1,1\n3,3');
 });
 
-integration('aborting the second file of a rename keeps the original pair together', async () => {
+integration('rename abort rolls back both moved chunks and preserves the original CSVs', async t => {
     const send = worker();
     const files = ['A.csv', 'A-Accel.csv'];
-    for (const filename of files) await send('write', { filename, data: [[0, 1]] });
-    const restore = abortMetadataWrite('B-Accel.csv');
-    try {
-        const reply = await send('renameRecording', { files, base: 'A', newBase: 'B' });
-        assert.equal(reply.success, false);
-    } finally { restore(); }
-    assert.deepEqual((await send('getFileCountFromIndexedDB')).allData, files.sort());
+    const channel = await send('write', { filename: files[0], data: [[0, 1], [1, 2]] });
+    const accel = await send('write', { filename: files[1], data: [[0, 3, 4, 5]], columns: ['X', 'Y', 'Z'] });
+    assert.equal(channel.success, true, channel.error);
+    assert.equal(accel.success, true, accel.error);
+
+    // Abort after both source deletes succeed, with the target copies already written.
+    const deleted = [];
+    const { delete: deleteChunk } = idb.IDBCursor.prototype;
+    t.mock.method(idb.IDBCursor.prototype, 'delete', function () {
+        const [filename] = this.primaryKey;
+        const tx = this.source.objectStore.transaction;
+        const request = deleteChunk.call(this);
+        request.addEventListener('success', () => {
+            deleted.push(filename);
+            if (filename === files[1]) tx.abort();
+        });
+        return request;
+    });
+
+    const reply = await send('renameRecording', { files, base: 'A', newBase: 'B' });
+    assert.equal(reply.success, false);
+    assert.deepEqual(deleted, files);
+    assert.deepEqual((await send('getFileCountFromIndexedDB')).allData, ['A-Accel.csv', 'A.csv']);
+    for (const [filename, expected] of [
+        [files[0], 'Counter,Channel1\n0,1\n1,2'],
+        [files[1], 'Counter,X,Y,Z\n0,3,4,5'],
+    ]) {
+        const csv = await send('saveDataByFilename', { filename, selectedChannels: [1] });
+        assert.equal(csv.success, true, csv.error);
+        assert.equal(await csv.blob.text(), expected);
+    }
 });
 
 integration('queued partial writes, paired rename collision, CSV and ZIP retain order and columns', async () => {
