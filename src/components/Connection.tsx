@@ -231,7 +231,7 @@ const Connection: React.FC<ConnectionProps> = ({
     const initialSelectedChannelsRef = useRef<any[]>([1]);
 
     // Buffer Management
-    const buffer: number[] = []; // Buffer to store incoming data
+
     const MAX_BUFFER_SIZE = 500;
     // Transport callbacks can outlive the render that started the recording.
     const recordingRowsRef = useRef<number[][]>([]);
@@ -584,6 +584,23 @@ const Connection: React.FC<ConnectionProps> = ({
             stopRecording();
         } else {
             setRecordingElapsedTime(elapsed);
+        }
+    };
+
+    const displayErrorRef = useRef(false);
+    const deliverSignal = (row: number[]) => {
+        // Save all channels before routing to the current view. A lost graphics
+        // context must not abort a serial read or the rest of a BLE batch.
+        if (isRecordingRef.current) recordRow(row.slice());
+        try {
+            datastream(row);
+            displayErrorRef.current = false;
+        } catch (error) {
+            if (!displayErrorRef.current) {
+                console.warn('Signal display failed:', error);
+                toast.error('Plot unavailable. Acquisition is still running.');
+                displayErrorRef.current = true;
+            }
         }
     };
 
@@ -1087,7 +1104,7 @@ const Connection: React.FC<ConnectionProps> = ({
 
     let prevSampleCounter: number | null = null;
     const samplesReceivedRef = useRef(0);
-    let channelData: number[] = [];
+
     interface BluetoothRemoteGATTCharacteristicExtended extends EventTarget {
         value?: DataView;
     }
@@ -1132,7 +1149,7 @@ const Connection: React.FC<ConnectionProps> = ({
             prevSampleCounter = sampleCounter;
         }
 
-        channelData.push(sampleCounter);
+        const channelData = [sampleCounter];
 
         for (let channel = 0; channel < config.maxChannels; channel++) {
             const sample = dataView.getInt16(1 + (channel * 2), false);
@@ -1147,18 +1164,7 @@ const Connection: React.FC<ConnectionProps> = ({
             );
         }
 
-        datastream(channelData);
-
-        if (isRecordingRef.current) {
-            const channeldatavalues = channelData
-                .slice(0, config.maxChannels + 1)
-                .map((value) => (value !== undefined ? value : null))
-                .filter((value): value is number => value !== null);
-
-            recordRow(channeldatavalues);
-        }
-
-        channelData = [];
+        deliverSignal(channelData);
         samplesReceivedRef.current += 1;
     }, [
         canvasElementCountRef.current, selectedChannels, timeBase
@@ -1559,10 +1565,12 @@ const Connection: React.FC<ConnectionProps> = ({
         setSelectedChannels(selectedChannels)
 
     }, [selectedChannels]);
-    const prevSampleCounterRef = useRef<number | null>(null); // Variable to store the previous counter value for loss detection
+
 
     // Function to read data from a connected device and process it
     const readData = async (): Promise<void> => {
+        const buffer: number[] = [];
+        let previous: number | null = null;
         const HEADER_LENGTH = 3; // Length of the packet header
         const NUM_CHANNELS = maxCanvasElementCountRef.current; // Number of channels in the data packet
         resetSessionFilters(NUM_CHANNELS, false);
@@ -1590,90 +1598,35 @@ const Connection: React.FC<ConnectionProps> = ({
                     console.log("Thank you for using our app!"); // Log a message when the stream ends
                     break; // Exit the loop if the stream is done
                 }
-                if (streamData) {
-                    const { value } = streamData; // Destructure the stream data to get its value
-                    buffer.push(...value); // Add the incoming data to the buffer
-                }
-
-                // Process packets while the buffer contains at least one full packet
-                while (buffer.length >= PACKET_LENGTH) {
-                    // Find the index of the synchronization bytes in the buffer
-                    const syncIndex = buffer.findIndex(
-                        (byte, index) =>
-                            byte === SYNC_BYTE1 && buffer[index + 1] === SYNC_BYTE2
-                    );
-
-                    if (syncIndex === -1) {
-                        // If no sync bytes are found, clear the buffer and continue
-                        buffer.length = 0; // Clear the buffer
+                if (!streamData) break;
+                // A Web Serial read can end anywhere, even between the two sync bytes.
+                // Only discard a candidate after its header or terminator fails.
+                for (const byte of streamData.value) buffer.push(byte);
+                let offset = 0;
+                while (offset + PACKET_LENGTH <= buffer.length) {
+                    if (buffer[offset] !== SYNC_BYTE1 || buffer[offset + 1] !== SYNC_BYTE2 ||
+                        buffer[offset + PACKET_LENGTH - 1] !== END_BYTE) {
+                        offset++;
                         continue;
                     }
-
-                    if (syncIndex + PACKET_LENGTH <= buffer.length) {
-                        // Check if a full packet is available in the buffer
-                        const endByteIndex = syncIndex + PACKET_LENGTH - 1; // Calculate the index of the end byte
-
-                        if (
-                            buffer[syncIndex] === SYNC_BYTE1 &&
-                            buffer[syncIndex + 1] === SYNC_BYTE2 &&
-                            buffer[endByteIndex] === END_BYTE
-                        ) {
-                            // Validate the packet by checking the sync and end bytes
-                            const packet = buffer.slice(syncIndex, syncIndex + PACKET_LENGTH); // Extract the packet from the buffer
-                            const channelData: number[] = []; // Array to store the extracted channel data
-                            const counter = packet[2]; // Extract the counter value from the packet
-                            channelData.push(counter); // Add the counter to the channel data
-                            for (let channel = 0; channel < NUM_CHANNELS; channel++) {
-                                const highByte = packet[channel * 2 + HEADER_LENGTH];
-                                const lowByte = packet[channel * 2 + HEADER_LENGTH + 1];
-                                const value = (highByte << 8) | lowByte;
-
-                                channelData.push(
-                                    notchFilters[channel].process(
-                                        EXGFilters[channel].process(
-                                            pointoneFilter[channel].process(value, appliedHPFiltersRef.current[channel] || 0),
-                                            appliedEXGFiltersRef.current[channel]
-                                        ),
-                                        appliedFiltersRef.current[channel]
-                                    )
-                                );
-
-                            }
-                            datastream(channelData); // Pass the channel data to the LineData function for further processing
-                            if (isRecordingRef.current) {
-                                // Keep every device channel in the recorded row (counter +
-                                // NUM_CHANNELS), not just the first `canvasElementCountRef.current`
-                                // (= number of *selected* channels) — slicing by selection count
-                                // silently dropped any selected channel whose number is higher
-                                // than how many are selected (e.g. channel 5 with only 3
-                                // selected). Column filtering by the actual selected channel
-                                // numbers happens later, at export time.
-                                const channeldatavalues = channelData
-                                    .slice(0, NUM_CHANNELS + 1)
-                                    .map((value) => (value !== undefined ? value : null))
-                                    .filter((value): value is number => value !== null); // Filter out null values
-                                recordRow(channeldatavalues);
-                            }
-
-                            if (prevSampleCounterRef.current !== null) {
-                                // If there was a previous counter value, check for data loss
-                                const expectedCounter: number = (prevSampleCounterRef.current + 1) % 256; // Calculate the expected counter value
-                                if (counter !== expectedCounter) {
-                                    // Check for data loss by comparing the current counter with the expected counter
-                                    console.warn(
-                                        `Data loss detected! Previous counter: ${prevSampleCounterRef.current}, Current counter: ${counter}`
-                                    );
-                                }
-                            }
-                            prevSampleCounterRef.current = counter; // Update the previous counter with the current counter
-                            buffer.splice(0, endByteIndex + 1); // Remove the processed packet from the buffer
-                        } else {
-                            buffer.splice(0, syncIndex + 1); // If packet is incomplete, remove bytes up to the sync byte
-                        }
-                    } else {
-                        break; // If a full packet is not available, exit the loop and wait for more data
+                    const counter = buffer[offset + 2];
+                    const row = [counter];
+                    for (let channel = 0; channel < NUM_CHANNELS; channel++) {
+                        const pos = offset + HEADER_LENGTH + channel * 2;
+                        const value = (buffer[pos] << 8) | buffer[pos + 1];
+                        const high = pointoneFilter[channel].process(value, appliedHPFiltersRef.current[channel] || 0);
+                        const exg = EXGFilters[channel].process(high, appliedEXGFiltersRef.current[channel]);
+                        row.push(notchFilters[channel].process(exg, appliedFiltersRef.current[channel]));
                     }
+                    deliverSignal(row);
+                    if (previous !== null && counter !== (previous + 1) % 256) {
+                        console.warn(`Signal counter discontinuity: ${previous} → ${counter}`);
+                    }
+                    previous = counter;
+                    offset += PACKET_LENGTH;
                 }
+                // Compact once per read, retaining at most one partial frame.
+                if (offset) buffer.splice(0, offset);
             }
         } catch (error) {
             console.warn("Error reading from device:", error); // Handle any errors that occur during the read process

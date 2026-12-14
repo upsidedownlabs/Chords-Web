@@ -13,7 +13,7 @@ class Filter {
 
 // Expose the real packet and UI handlers without rendering the JSX. Keep ref
 // identity across renders so an old transport callback sees a new UI session.
-function mount() {
+function mount(datastream = noop) {
     const source = readFileSync('src/components/Connection.tsx', 'utf8');
     const body = source.slice(0, source.indexOf('    const viewControls =')).replaceAll('import.meta.url', "'https://localhost/'");
     const { outputText } = ts.transpileModule(body + `
@@ -43,7 +43,7 @@ function mount() {
         id => id === './plotTiming' ? require('./plotTiming.cjs') : mocks, Worker);
     function render() {
         index = 0;
-        return mod.default(new Proxy({ selectedChannels: [1] }, { get: (obj, k) => obj[k] ?? noop }));
+        return mod.default(new Proxy({ selectedChannels: [1], datastream }, { get: (obj, k) => obj[k] ?? noop }));
     }
     const ui = render();
     ui.deviceConfigRef.current = { sampleLength: 3, maxChannels: 1 };
@@ -53,6 +53,40 @@ function mount() {
 
 const packet = (...bytes) => new DataView(Uint8Array.from(bytes).buffer);
 const writes = messages => messages.filter(m => m.action === 'write');
+
+async function recordSerial(chunks, draw) {
+    const { ui, messages } = mount(draw);
+    ui.maxCanvasElementCountRef.current = 1;
+    ui.isDeviceConnectedRef.current = true;
+    ui.readerRef.current = { read: () => chunks.length ? { value: chunks.shift() } : { done: true } };
+    ui.handleRecord();
+    await ui.readData();
+    return writes(messages).flatMap(m => m.data);
+}
+
+test('serial retains a split sync byte after noise and recovers complete rows in order', async () => {
+    const bytes = [0, 0, 0, 0, 0, 0xc7, 0x7c, 255, 0xc7, 0x7c, 1, 0xc7, 0x7c, 0, 0, 6, 1];
+    const rows = await recordSerial([bytes.slice(0, 6), bytes.slice(6, 14), bytes.slice(14)]);
+    assert.deepEqual(rows, [[255, 0xc77c], [0, 6]]);
+});
+
+test('large serial reads preserve every counter, value and partial tail across writes', async () => {
+    const expected = Array.from({ length: 25003 }, (_, i) => [i % 256, (i * 41) % 65536]);
+    const bytes = expected.flatMap(([counter, v]) => [0xc7, 0x7c, counter, v >> 8, v & 255, 1]);
+    assert.deepEqual(await recordSerial([bytes.slice(0, -2), bytes.slice(-2)]), expected);
+});
+
+test('a failed display callback cannot terminate serial capture or skip BLE rows', async () => {
+    const fail = () => { throw Error('display unavailable'); };
+    const expected = [[1, 9], [2, 8]];
+    const rows = await recordSerial([[0xc7, 0x7c, 1, 0, 9, 1, 0xc7, 0x7c, 2, 0, 8, 1]], fail);
+    assert.deepEqual(rows, expected);
+    const { ui, messages } = mount(fail);
+    ui.handleRecord();
+    for (const [counter, value] of expected) ui.processSample(packet(counter, 0, value));
+    ui.handleRecord();
+    assert.deepEqual(writes(messages).flatMap(m => m.data), expected);
+});
 
 test('overlapping downloads keep their own filename and surface failed writes', async () => {
     const { ui, messages, errors, downloads } = mount();
