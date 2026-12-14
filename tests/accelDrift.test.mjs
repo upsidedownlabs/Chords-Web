@@ -104,3 +104,29 @@ test('a single late burst cannot pull playback down within the same nominal band
     for (let i = 0; i < 5; i++) assert.equal(clock.tick(500)[0] * 32768, 1);
     assert.equal(clock.tick(500)[0] * 32768, 2);
 });
+
+for (const imu of [99, 101.25]) {
+    test(`large first burst survives small ${imu} Hz packets while 1000 SPS is unknown`, () => {
+        const clock = new AccelClock();
+        let received = 0, displayed = 0;
+        for (let k = 0; k < 3000; k++) {
+            const length = 60 + Math.floor(k * imu / 50) - received;
+            const rows = Array.from({ length }, (_, i) => [i, ++received, 0, 0]);
+            assert.equal(clock.receive(rows, k * 20), 0, `overflow at ${k * 20} ms`);
+            for (let i = 0; i < 20; i++) {
+                const point = clock.tick(k < 200 ? 125 : 1000, k < 200);
+                if (k < 2) {
+                    assert.equal(point, null);
+                    continue;
+                }
+                assert.ok(point, `starved at ${k * 20} ms`);
+                const next = point[0] * 32768;
+                assert.ok(next === displayed || next === displayed + 1);
+                displayed = next;
+            }
+            if (k >= 200) assert.ok(received - displayed < 12);
+        }
+        for (let i = 0; i < 200; i++) clock.tick(1000);
+        assert.equal(clock.tick(1000), null);
+    });
+}

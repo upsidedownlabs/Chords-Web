@@ -30,6 +30,7 @@ export class AccelClock {
     private lastArrival?: number;
     private start?: number;
     private sparseWindow = false;
+    private burstLimit = 0;
     private periods = 0;
     private longestMs = 0;
     private longestPeriods = 0;
@@ -125,8 +126,12 @@ export class AccelClock {
         }
         this.pace = this.playbackRate(periods > rows.length);
         for (const point of batch) this.queue.push(point);
-        // Allow a complete notification plus one waiting for clock priming.
-        const limit = Math.max(32, Math.ceil(nearestRate(this.rate) / 2), 2 * batch.length);
+        // Keep room for two packets while priming. Don't shrink the FIFO
+        // again until a large burst has drained into the normal budget.
+        const normal = Math.max(32, Math.ceil(nearestRate(this.rate) / 2));
+        if (this.queue.length <= normal) this.burstLimit = 0;
+        this.burstLimit = Math.max(this.burstLimit, 2 * batch.length);
+        const limit = Math.max(normal, this.burstLimit);
         if (this.queue.length > limit) {
             dropped += this.queue.splice(0, this.queue.length - limit).filter(Boolean).length;
         }
