@@ -26,7 +26,7 @@ const handleMessage = async (db: IDBDatabase, message: MessageEvent['data']) => 
     const { action, data, filename, selectedChannels, columns, base, newBase, files } = message;
     switch (action) {
         case 'write':
-            await writeToIndexedDB(db, data, filename, columns);
+            await writeToIndexedDB(db, data, filename, columns, message.rawADC === true);
             break;
         case 'getFileCountFromIndexedDB':
             return { allData: await getFileCountFromIndexedDB(db) };
@@ -66,6 +66,7 @@ interface FileMetadata {
     // Column names after "Counter" for files that are not channel recordings
     // (e.g. the accelerometer file); channel files leave this unset.
     columns?: string[];
+    rawADC?: boolean;
 }
 
 // Function to open IndexedDB
@@ -148,10 +149,10 @@ const recordingTransaction = async <T>(db: IDBDatabase, mode: 'readonly' | 'read
     }
 };
 
-const writeToIndexedDB = (db: IDBDatabase, data: number[][], filename: string, columns?: string[]) =>
+const writeToIndexedDB = (db: IDBDatabase, data: number[][], filename: string, columns?: string[], rawADC = false) =>
     recordingTransaction(db, 'readwrite', async (files, chunks) => {
         const metadata: FileMetadata = await resultOf(files.get(filename)) ?? {
-            filename, totalChunks: 0, totalRecords: 0, created: new Date(), columns,
+            filename, totalChunks: 0, totalRecords: 0, created: new Date(), columns, rawADC,
         };
         let offset = 0;
         while (offset < data.length) {
@@ -209,7 +210,7 @@ const readCSV = async (chunks: IDBObjectStore, metadata: FileMetadata, selectedC
                     throw new Error(`Selected channels unavailable in '${filename}'. Download all channels instead.`);
                 }
                 const header = columns ?? (selection ?? Array.from({ length: width - 1 }, (_, j) => j + 1))
-                    .map(n => `Channel${n}`);
+                    .map(n => `Channel${n}${metadata.rawADC ? '_ADC_counts' : ''}`);
                 parts.push(['Counter', ...header].join(','));
             }
             rows.push(selection ? [row[0], ...selection.map(n => row[n])].join(',') : row.join(','));

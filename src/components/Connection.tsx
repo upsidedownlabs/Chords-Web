@@ -576,7 +576,7 @@ const Connection: React.FC<ConnectionProps> = ({
         const filename = currentFileNameRef.current;
         if (!data.length || !filename) return;
         recordingRowsRef.current = [];
-        void requestRecording('write', { data, filename });
+        void requestRecording('write', { data, filename, rawADC: recordRawRef.current });
     };
 
     const recordRow = (row: number[]) => {

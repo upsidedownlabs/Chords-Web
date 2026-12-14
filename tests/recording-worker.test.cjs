@@ -21,6 +21,14 @@ function worker(indexedDB = new idb.IDBFactory()) {
     });
 }
 
+integration('raw startup ADC counts are labelled even for selected channels', async () => {
+    const send = worker();
+    const filename = 'startup.csv';
+    await send('write', { filename, rawADC: true, data: [[0, 1024, 1234]] });
+    const csv = await send('saveDataByFilename', { filename, selectedChannels: [2] });
+    assert.equal(await csv.blob.text(), 'Counter,Channel2_ADC_counts\n0,1234');
+});
+
 // Queue a real writer on a second connection immediately behind the first
 // export read. Any later transaction would see the writer's changes.
 async function raceExport(t, indexedDB, startExport, mutate) {
