@@ -5,7 +5,7 @@ import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { EXGFilter, Notch, HighPassFilter } from './filters';
 import { BleNotifications } from './bleNotifications';
-import { createRateDetector } from './bleRate';
+import { cachedBleRate, createRateDetector, rememberBleRate } from './bleRate';
 import { MAX_REPFORGE_CHANNELS } from './RepForge';
 import { useTheme } from "next-themes";
 import { useRouter } from "next/navigation"; // Import useRouter
@@ -86,6 +86,7 @@ interface ConnectionProps {
     SetZoom: React.Dispatch<React.SetStateAction<number>>;
     SetCurrentSnapshot: React.Dispatch<React.SetStateAction<number>>;
     currentSamplingRate: number;
+    setRatePending: (pending: boolean) => void;
     setCurrentSamplingRate: React.Dispatch<React.SetStateAction<number>>;
     currentSnapshot: number;
     Zoom: number;
@@ -133,6 +134,7 @@ const Connection: React.FC<ConnectionProps> = ({
     timeBase,
     setTimeBase,
     currentSamplingRate,
+    setRatePending,
     setCurrentSamplingRate,
     accelstream,
     Accel,
@@ -698,6 +700,7 @@ const Connection: React.FC<ConnectionProps> = ({
                 maxCanvasElementCountRef.current = channel_count || 0;
 
                 if (sampling_rate) {
+                    setRatePending(false);
                     setCurrentSamplingRate(sampling_rate);
                     samplingrateref.current = sampling_rate;
                 }
@@ -1102,9 +1105,7 @@ const Connection: React.FC<ConnectionProps> = ({
     const IMU_CHAR_UUID = "5a153fa9-7be0-400c-8ef8-d84502b31c4d";
     const imuCharRef = useRef<EventTarget | null>(null);
 
-    let prevSampleCounter: number | null = null;
-    const samplesReceivedRef = useRef(0);
-
+    const lastBleCounter = useRef<number | null>(null);
     interface BluetoothRemoteGATTCharacteristicExtended extends EventTarget {
         value?: DataView;
     }
@@ -1139,16 +1140,13 @@ const Connection: React.FC<ConnectionProps> = ({
 
         const sampleCounter = dataView.getUint8(0);
 
-        if (prevSampleCounter === null) {
-            prevSampleCounter = sampleCounter;
-        } else {
-            const expected = (prevSampleCounter + 1) % 256;
+        if (lastBleCounter.current !== null) {
+            const expected = (lastBleCounter.current + 1) % 256;
             if (sampleCounter !== expected) {
                 console.log(`Missing sample: expected ${expected}, got ${sampleCounter}`);
             }
-            prevSampleCounter = sampleCounter;
         }
-
+        lastBleCounter.current = sampleCounter;
         const channelData = [sampleCounter];
 
         for (let channel = 0; channel < config.maxChannels; channel++) {
@@ -1165,29 +1163,27 @@ const Connection: React.FC<ConnectionProps> = ({
         }
 
         deliverSignal(channelData);
-        samplesReceivedRef.current += 1;
     }, [
         canvasElementCountRef.current, selectedChannels, timeBase
     ]);
-    function handleNotification(event: Event): void {
+    function handleNotification(event: Event): number {
         const target = event.target as BluetoothRemoteGATTCharacteristicExtended;
         if (!target.value) {
-            console.log("Received event with no value.");
-            return;
+            return 0;
         }
 
         const config = deviceConfigRef.current;
         const value = target.value;
 
-        // NPG Lite sends 10 samples per notification, the NPG Lite Band 20:
         // accept any whole number of samples.
         if (value.byteLength > 0 && value.byteLength % config.sampleLength === 0) {
             for (let i = 0; i < value.byteLength; i += config.sampleLength) {
                 processSample(new DataView(value.buffer, value.byteOffset + i, config.sampleLength));
             }
-        } else {
-            console.log("Unexpected packet length: " + value.byteLength);
+            return value.byteLength / config.sampleLength;
         }
+        console.log("Unexpected packet length: " + value.byteLength);
+        return 0;
     }
 
     function handleIMUNotification(event: Event): void {
@@ -1245,8 +1241,8 @@ const Connection: React.FC<ConnectionProps> = ({
         try {
             setIsfftLoading(true);
             const nav = navigator as any;
-            if (!nav.bluetooth) {
-                console.log("Web Bluetooth API is not available in this browser.");
+            if (!nav.bluetooth?.requestDevice) {
+                toast.error("Web Bluetooth is unavailable. Open this page over HTTPS in a supported browser such as Chrome or Edge, or use USB serial.");
                 return;
             }
 
@@ -1286,9 +1282,12 @@ const Connection: React.FC<ConnectionProps> = ({
             console.log("Initializing filters for", channelCount, "channels");
 
             resetSessionFilters(channelCount, imu !== null);
-            // Start at 500 sps; the real rate is measured once samples arrive.
-            setupBleFilters(channelCount, 500);
-
+            const initialRate = cachedBleRate(device.id);
+            setupBleFilters(channelCount, initialRate);
+            samplingrateref.current = initialRate;
+            setCurrentSamplingRate(initialRate);
+            setRatePending(true);
+            lastBleCounter.current = null;
 
             // Try to get battery characteristic if device supports it
             if (deviceConfigRef.current.hasBattery && BATTERY_CHAR_UUID) {
@@ -1316,9 +1315,42 @@ const Connection: React.FC<ConnectionProps> = ({
             }
 
             if (bleRef.current !== stream) return;
-            const encoder = new TextEncoder();
-            await controlChar.writeValue(encoder.encode("START"));
-            await stream.subscribe(dataChar, handleNotification);
+            // Always validate the hint afresh. Start timing with actual data,
+            // not GATT setup or the completion of the START write.
+            let lastData = performance.now();
+            let measure: ReturnType<typeof createRateDetector> | undefined;
+            let pending = true;
+            const applyRate = (rate: number) => {
+                if (rate === samplingrateref.current) return;
+                samplingrateref.current = rate;
+                setupBleFilters(channelCount, rate);
+                setCurrentSamplingRate(rate);
+            };
+            const preview = (rate: number) => {
+                // Don't perturb a good hint for a small provisional difference.
+                if (Math.abs(rate - initialRate) > initialRate * 0.05) applyRate(rate);
+            };
+            await stream.subscribe(dataChar, event => {
+                if (bleRef.current !== stream) return;
+                const now = performance.now();
+                const rows = handleNotification(event);
+                if (!rows) return;
+                const stalled = now - lastData > 3000;
+                lastData = now;
+                if (!measure || stalled) {
+                    measure = createRateDetector(now, pending ? undefined : samplingrateref.current,
+                        !measure && pending ? preview : undefined);
+                    return;
+                }
+                const rate = measure(rows, now);
+                if (rate === null || (!pending && rate === samplingrateref.current)) return;
+                applyRate(rate);
+                rememberBleRate(device.id, rate);
+                pending = false;
+                setRatePending(false);
+            });
+            if (bleRef.current !== stream) return;
+            await controlChar.writeValue(new TextEncoder().encode("START"));
             if (bleRef.current !== stream) return;
             imuCharRef.current = imu;
             const hasAccel = imu !== null;
@@ -1343,9 +1375,6 @@ const Connection: React.FC<ConnectionProps> = ({
             setSelectedBits(12);
             detectedBitsRef.current = 12;
             setSelectedChannel(1);
-            setCurrentSamplingRate(500);
-            samplingrateref.current = 500;
-            samplesReceivedRef.current = 0;
             Accel?.(hasAccel);
             setIsBand(hasAccel);
 
@@ -1354,19 +1383,9 @@ const Connection: React.FC<ConnectionProps> = ({
                 clearInterval(disconnectIntervalRef.current);
                 disconnectIntervalRef.current = null;
             }
-            const measureRate = createRateDetector(performance.now());
             disconnectIntervalRef.current = setInterval(() => {
-                const samples = samplesReceivedRef.current;
-                samplesReceivedRef.current = 0;
-                if (samples === 0) {
+                if (bleRef.current === stream && performance.now() - lastData >= 5000) {
                     void disconnect();
-                    return;
-                }
-                const rate = measureRate(samples, performance.now());
-                if (rate !== null && rate !== samplingrateref.current) {
-                    samplingrateref.current = rate;
-                    setupBleFilters(channelCount, rate);
-                    setCurrentSamplingRate(rate);
                 }
             }, 1000);
 
@@ -1375,6 +1394,7 @@ const Connection: React.FC<ConnectionProps> = ({
         } catch (error) {
             if (stream && bleRef.current === stream) {
                 bleRef.current = null;
+                setRatePending(false);
                 imuCharRef.current = null;
                 setBatteryLevel(null);
                 await stream.close();
@@ -1394,6 +1414,7 @@ const Connection: React.FC<ConnectionProps> = ({
         const stream = bleRef.current;
         if (!stream) return bleClosing ?? undefined;
         bleRef.current = null;
+        setRatePending(false);
         imuCharRef.current = null;
         bleClosing = stream.close().finally(() => {
             bleClosing = null;

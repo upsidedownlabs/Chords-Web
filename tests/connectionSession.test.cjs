@@ -9,7 +9,7 @@ function deferred() {
     const promise = new Promise(done => { resolve = done; });
     return { promise, resolve };
 }
-class Filter { setbits() {} setSamplingRate() {} }
+class Filter { process(x) { return x; } setbits() {} setSamplingRate() {} }
 class Characteristic extends EventTarget {
     async writeValue() {}
     async startNotifications() {}
@@ -17,7 +17,7 @@ class Characteristic extends EventTarget {
 }
 
 // Exercise the component handlers without rendering the page or opening a device picker.
-function mount() {
+function mount(storage = new Map()) {
     const source = readFileSync('src/components/Connection.tsx', 'utf8');
     const body = source.slice(0, source.indexOf('    const viewControls =')).replaceAll('import.meta.url', "'https://localhost/'");
     const compile = code => ts.transpileModule(code, { fileName: 'Connection.tsx', compilerOptions: {
@@ -25,12 +25,25 @@ function mount() {
     } }).outputText;
     const ble = {};
     new Function('exports', compile(readFileSync('src/components/bleNotifications.ts', 'utf8')))(ble);
+    const clock = { time: 0, now() { return this.time; } };
+    const rates = [], pending = [], errors = [], rows = [], timers = [];
+    const rate = {};
+    new Function('exports', 'localStorage', compile(readFileSync('src/components/bleRate.ts', 'utf8')))(rate, {
+        getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value),
+    });
     const effects = [];
     const hooks = { useState: value => [value, noop], useRef: current => ({ current }),
         useCallback: fn => fn, useEffect: fn => effects.push(fn), useReducer: () => [0, noop] };
     const mocks = { ...hooks, default: hooks, useTheme: () => ({}), useRouter: noop,
-        Notch: Filter, EXGFilter: Filter, HighPassFilter: Filter, createRateDetector: noop,
-        toast: { message: noop, error: noop } };
+        Notch: Filter, EXGFilter: Filter, HighPassFilter: Filter, jsx: noop,
+        toast: { message: noop, error: e => errors.push(e) } };
+    const data = new Characteristic();
+    let counter = 0;
+    function emit(n = 10) {
+        data.value = new DataView(new ArrayBuffer(n * 7));
+        for (let i = 0; i < n; i++) data.value.setUint8(7 * i, counter++);
+        data.dispatchEvent(new Event('characteristicvaluechanged'));
+    }
     const server = {
         connected: false, connects: 0,
         async connect() { this.connects++; this.connected = true; return this; },
@@ -38,21 +51,25 @@ function mount() {
         async getPrimaryService() { return this; },
         async getCharacteristic(uuid) {
             if (device.lite && uuid === ui.IMU_CHAR_UUID) throw new DOMException('no IMU', 'NotFoundError');
+            if (uuid === ui.DATA_CHAR_UUID) return data;
+            if (uuid === ui.CONTROL_CHAR_UUID) return { writeValue: () => emit() };
             return new Characteristic();
         },
     };
-    const device = { name: 'NPG', gatt: server };
+    const device = { id: 'test-id', name: 'NPG', gatt: server };
     const bluetooth = { picks: 0, async requestDevice() { this.picks++; return device; } };
     const mod = {};
-    const code = compile(body + `return { connectBLE, disconnect, bleRef, IMU_CHAR_UUID,
+    const code = compile(body + `return { connectBLE, disconnect, bleRef, IMU_CHAR_UUID, DATA_CHAR_UUID, CONTROL_CHAR_UUID, formatPortInfo,
         appliedEXGFiltersRef, appliedHPFiltersRef, appliedFiltersRef, removeHPFFromAllChannels,
         readData, readerRef, isDeviceConnectedRef, maxCanvasElementCountRef }; }; export default Connection;`);
-    new Function('exports', 'require', 'navigator', 'Worker', 'setInterval', code)(mod,
-        id => id === './bleNotifications' ? ble : mocks, { bluetooth },
-        class { postMessage() {} addEventListener() {} }, noop);
-    const ui = mod.default(new Proxy({ selectedChannels: [1] }, { get: (obj, k) => obj[k] ?? noop }));
+    const nav = { bluetooth };
+    new Function('exports', 'require', 'navigator', 'Worker', 'setInterval', 'performance', code)(mod,
+        id => id === './bleNotifications' ? ble : id === './bleRate' ? rate : mocks, nav,
+        class { postMessage() {} addEventListener() {} }, fn => { timers.push(fn); }, clock);
+    const ui = mod.default(new Proxy({ selectedChannels: [1], datastream: row => rows.push(row),
+        setCurrentSamplingRate: r => rates.push(r), setRatePending: v => pending.push(v) }, { get: (obj, k) => obj[k] ?? noop }));
     const unmount = effects.find(fn => fn.toString().includes('mountedRef.current = true'))();
-    return { ui, bluetooth, server, device, unmount };
+    return { ui, bluetooth, server, device, unmount, clock, emit, rates, pending, errors, rows, timers, nav };
 }
 
 test('a pending stop blocks reconnect to the same server and double clicks open one picker', async () => {
@@ -123,4 +140,94 @@ test('serial initializes only its own filter defaults before reading the first p
     } };
     await ui.readData();
     assert.deepEqual(firstRead, [{}, {}, { 0: 1, 1: 1 }]);
+});
+
+test('BLE listens before START and rechecks the cached rate by device ID, not name', async () => {
+    const storage = new Map();
+    for (const [id, name, initial, actual] of [
+        ['a', 'one', 125, 250], ['a', 'two', 250, 256], ['b', 'two', 125, 125], ['a', 'two', 256, 333],
+    ]) {
+        const { ui, clock, emit, device, rates, pending, rows } = mount(storage);
+        Object.assign(device, { id, name });
+        await ui.connectBLE();
+        assert.equal(rows.length, 10);
+        assert.deepEqual(rates, [initial]);
+        assert.equal(pending.at(-1), true);
+        for (let i = 1; i <= 6 * actual / 10; i++) {
+            clock.time = i * 10000 / actual;
+            emit();
+        }
+        assert.equal(pending.at(-1), false);
+        assert.deepEqual(rates, initial === actual ? [initial] : [initial, actual]);
+        await ui.disconnect();
+    }
+});
+
+test('brief silence is recoverable; an expired BLE timer cannot close a later session', async () => {
+    const { ui, server, timers, clock, emit, rates } = mount();
+    await ui.connectBLE();
+    clock.time = 2000;
+    timers[0]();
+    assert.equal(server.connected, true);
+    emit();
+    clock.time = 3000;
+    timers[0]();
+    assert.equal(server.connected, true);
+    await ui.disconnect();
+    ui.formatPortInfo({ usbVendorId: 1 }, '', { sampling_rate: 777 });
+    timers[0]();
+    assert.equal(rates.at(-1), 777);
+    await ui.connectBLE();
+    clock.time = 12000;
+    timers[0]();
+    assert.ok(ui.bleRef.current);
+    timers[1]();
+    assert.equal(ui.bleRef.current, null);
+    await ui.disconnect();
+});
+
+test('missing Web Bluetooth shows actionable guidance', async () => {
+    const { ui, nav, errors } = mount();
+    delete nav.bluetooth;
+    await ui.connectBLE();
+    assert.match(errors[0], /Bluetooth.*HTTPS/i);
+});
+
+test('rapid preview changes the provisional timebase once without persisting it', async () => {
+    const storage = new Map();
+    const { ui, clock, emit, pending, rates } = mount(storage);
+    await ui.connectBLE();
+    assert.deepEqual(rates, [125]);
+    for (let i = 1; i <= 50; i++) {
+        clock.time = i * 20;
+        emit();
+    }
+    assert.deepEqual(rates, [125, 500]);
+    assert.equal(storage.size, 0);
+    assert.deepEqual(pending, [true]);
+    for (let i = 51; i <= 250; i++) {
+        clock.time = i * 20;
+        emit();
+    }
+    assert.deepEqual(rates, [125, 500]);
+    assert.deepEqual(pending, [true, false]);
+    assert.deepEqual([...storage.values()], ['500']);
+    await ui.disconnect();
+});
+
+test('blocked storage and missing IDs do not break acquisition or share a cache', async () => {
+    const blocked = () => { throw new Error('storage unavailable'); };
+    for (const [storage, id] of [[{ get: blocked, set: blocked }, 'a'], [new Map(), undefined]]) {
+        const { ui, device, clock, emit, pending, rates } = mount(storage);
+        device.id = id;
+        await ui.connectBLE();
+        for (let i = 1; i <= 100; i++) {
+            clock.time = i * 40;
+            emit();
+        }
+        assert.deepEqual(rates, [125, 250]);
+        assert.equal(pending.at(-1), false);
+        if (storage instanceof Map) assert.equal(storage.size, 0);
+        await ui.disconnect();
+    }
 });
