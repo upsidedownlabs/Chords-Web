@@ -11,8 +11,7 @@ try { idb = require('fake-indexeddb'); } catch (error) {
 }
 const integration = (name, fn) => test(name, { skip: !idb && 'requires fake-indexeddb@6', timeout: 5000 }, fn);
 
-function worker() {
-    const indexedDB = new idb.IDBFactory();
+function worker(indexedDB = new idb.IDBFactory()) {
     const { outputText } = ts.transpileModule(readFileSync('workers/indexedDBWorker.ts', 'utf8'), {
         compilerOptions: { module: ts.ModuleKind.CommonJS, esModuleInterop: true, target: ts.ScriptTarget.ES2022 },
     });
@@ -25,6 +24,73 @@ function worker() {
         self.onmessage({ data: { action, requestId: ++requestId, ...payload } });
     });
 }
+
+// Queue a real writer on a second connection immediately behind the first
+// export read. Any later transaction would see the writer's changes.
+async function raceExport(t, indexedDB, startExport, mutate) {
+    const other = await new Promise((resolve, reject) => {
+        const open = indexedDB.open('ChordsRecordings');
+        open.onsuccess = () => resolve(open.result);
+        open.onerror = () => reject(open.error);
+    });
+    t.after(() => other.close());
+    const { transaction } = idb.IDBDatabase.prototype;
+    let write;
+    t.mock.method(idb.IDBDatabase.prototype, 'transaction', function (...args) {
+        const read = transaction.apply(this, args);
+        if (!write && read.mode === 'readonly') {
+            const tx = transaction.call(other, ['FileMetadata', 'DataChunks'], 'readwrite');
+            write = new Promise((resolve, reject) => {
+                tx.oncomplete = () => resolve();
+                tx.onabort = () => reject(tx.error);
+                mutate(tx.objectStore('FileMetadata'), tx.objectStore('DataChunks'));
+            });
+        }
+        return read;
+    });
+    const reply = await startExport();
+    assert.ok(write);
+    await write;
+    assert.equal(reply.success, true, reply.error);
+    return reply.blob;
+}
+
+integration('CSV keeps the original partial chunk during a concurrent append', async t => {
+    const indexedDB = new idb.IDBFactory();
+    const send = worker(indexedDB);
+    const filename = 'A.csv';
+    const payload = { filename, selectedChannels: [1] };
+    await send('write', { filename, data: [[0, 1]] });
+    const blob = await raceExport(t, indexedDB, () => send('saveDataByFilename', payload), (files, chunks) => {
+        files.put({ filename, totalChunks: 1, totalRecords: 2 });
+        chunks.put({ filename, chunkIndex: 0, data: [[0, 1], [1, 2]] });
+    });
+    assert.equal(await blob.text(), 'Counter,Channel1\n0,1');
+    assert.equal(await (await send('saveDataByFilename', payload)).blob.text(), 'Counter,Channel1\n0,1\n1,2');
+});
+
+integration('ZIP keeps both original names and rows during a concurrent paired rename', async t => {
+    const indexedDB = new idb.IDBFactory();
+    const send = worker(indexedDB);
+    const pair = [
+        { filename: 'A.csv', data: [[0, 1]] },
+        { filename: 'A-Accel.csv', data: [[0, 2, 3, 4]], columns: ['X', 'Y', 'Z'] },
+    ];
+    for (const file of pair) await send('write', file);
+    const blob = await raceExport(t, indexedDB, () => send('saveAsZip', { selectedChannels: [1] }), (files, chunks) => {
+        for (const { filename, data, columns } of pair) {
+            const renamed = filename.replace(/^A/, 'B');
+            files.delete(filename);
+            chunks.delete([filename, 0]);
+            files.add({ filename: renamed, totalChunks: 1, totalRecords: 1, columns });
+            chunks.add({ filename: renamed, chunkIndex: 0, data });
+        }
+    });
+    const zip = await JSZip.loadAsync(await blob.arrayBuffer());
+    assert.equal(await zip.file('A/A.csv').async('string'), 'Counter,Channel1\n0,1');
+    assert.equal(await zip.file('A/A-Accel.csv').async('string'), 'Counter,X,Y,Z\n0,2,3,4');
+    assert.deepEqual((await send('getFileCountFromIndexedDB')).allData, ['B-Accel.csv', 'B.csv']);
+});
 
 // A request can succeed before the transaction aborts (e.g. storage quota).
 function abortMetadataWrite(filename) {

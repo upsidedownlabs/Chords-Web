@@ -36,7 +36,7 @@ const handleMessage = async (db: IDBDatabase, message: MessageEvent['data']) => 
             return { blob: await saveDataByFilename(db, filename, selectedChannels) };
         case 'deleteFile':
             if (!filename) throw new Error('Filename is required.');
-            await mutateRecording(db, async (files, chunks) => {
+            await recordingTransaction(db, 'readwrite', async (files, chunks) => {
                 files.delete(filename);
                 chunks.delete(IDBKeyRange.bound([filename, 0], [filename, Infinity]));
             });
@@ -44,7 +44,7 @@ const handleMessage = async (db: IDBDatabase, message: MessageEvent['data']) => 
         case 'renameRecording':
             return { renamed: await renameRecording(db, base, newBase, files) };
         case 'deleteAll':
-            await mutateRecording(db, async (files, chunks) => {
+            await recordingTransaction(db, 'readwrite', async (files, chunks) => {
                 files.clear();
                 chunks.clear();
             });
@@ -115,30 +115,6 @@ const performIndexDBTransaction = async <T>(
     }
 };
 
-// Function to get or create file metadata
-const getFileMetadata = async (db: IDBDatabase, filename: string): Promise<FileMetadata> => {
-    return performIndexDBTransaction(db, "FileMetadata", "readonly", (store) => {
-        return new Promise<FileMetadata>((resolve, reject) => {
-            const request = store.get(filename);
-            request.onsuccess = () => {
-                if (request.result) {
-                    resolve(request.result);
-                } else {
-                    // Create default metadata
-                    resolve({
-                        filename,
-                        totalChunks: 0,
-                        totalRecords: 0,
-                        lastUpdated: new Date(),
-                        created: new Date()
-                    });
-                }
-            };
-            request.onerror = () => reject(request.error);
-        });
-    });
-};
-
 const resultOf = <T>(request: IDBRequest<T>) => new Promise<T>((resolve, reject) => {
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
@@ -146,10 +122,10 @@ const resultOf = <T>(request: IDBRequest<T>) => new Promise<T>((resolve, reject)
 
 // Request success is provisional. Keep metadata and chunks in one transaction
 // and acknowledge the operation only after IndexedDB commits both stores.
-const mutateRecording = async <T>(db: IDBDatabase,
+const recordingTransaction = async <T>(db: IDBDatabase, mode: 'readonly' | 'readwrite',
     operation: (files: IDBObjectStore, chunks: IDBObjectStore) => Promise<T>
 ): Promise<T> => {
-    const tx = db.transaction(['FileMetadata', 'DataChunks'], 'readwrite');
+    const tx = db.transaction(['FileMetadata', 'DataChunks'], mode);
     const committed = new Promise<void>((resolve, reject) => {
         tx.oncomplete = () => resolve();
         tx.onabort = () => reject(tx.error ?? new Error('Recording transaction aborted.'));
@@ -166,7 +142,7 @@ const mutateRecording = async <T>(db: IDBDatabase,
 };
 
 const writeToIndexedDB = (db: IDBDatabase, data: number[][], filename: string, columns?: string[]) =>
-    mutateRecording(db, async (files, chunks) => {
+    recordingTransaction(db, 'readwrite', async (files, chunks) => {
         const metadata: FileMetadata = await resultOf(files.get(filename)) ?? {
             filename, totalChunks: 0, totalRecords: 0, created: new Date(), columns,
         };
@@ -192,87 +168,16 @@ const writeToIndexedDB = (db: IDBDatabase, data: number[][], filename: string, c
         files.put(metadata);
     });
 
-// Function to read all data for a file
-// Helper: merge two data arrays
-const mergeArrays = (a: number[][], b: number[][]): number[][] => {
-    if (!a || a.length === 0) return b || [];
-    if (!b || b.length === 0) return a || [];
-    return [...a, ...b];
-};
-
-// Function to read all data for a file (tree-style merging)
-const readFileData = async (
-    db: IDBDatabase,
-    filename: string
-): Promise<number[][]> => {
-    const metadata = await getFileMetadata(db, filename);
-
-    if (!metadata || metadata.totalChunks === 0) {
-        return [];
-    }
-
-    // Step 1: Load all chunks into an array
-    let chunkBuffers: number[][][] = [];
-
-    for (let chunkIndex = 0; chunkIndex < metadata.totalChunks; chunkIndex++) {
-        const chunk = await performIndexDBTransaction(
-            db,
-            "DataChunks",
-            "readonly",
-            (store) => {
-                return new Promise<any>((resolve, reject) => {
-                    const key = [filename, chunkIndex];
-                    const request = store.get(key);
-                    request.onsuccess = () => resolve(request.result);
-                    request.onerror = () => reject(request.error);
-                });
-            }
-        );
-
-        if (chunk && Array.isArray(chunk.data)) {
-            chunkBuffers.push(chunk.data);
-        }
-    }
-
-    // Step 2: Tree-style pairwise merge
-    while (chunkBuffers.length > 1) {
-        const nextLevel: number[][][] = [];
-
-        for (let i = 0; i < chunkBuffers.length; i += 2) {
-            if (i + 1 < chunkBuffers.length) {
-                // merge pairs
-                const merged = mergeArrays(chunkBuffers[i], chunkBuffers[i + 1]);
-                nextLevel.push(merged);
-            } else {
-                // odd chunk, carry forward
-                nextLevel.push(chunkBuffers[i]);
-            }
-        }
-
-        chunkBuffers = nextLevel;
-    }
-
-    // Final merged result
-    return chunkBuffers[0] || [];
-};
-
-// Function to convert data to CSV
-const convertToCSV = (data: any[], selectedChannels: number[], columns?: string[]): string => {
-    if (!Array.isArray(data) || data.length === 0) return "";
-
+const csvRows = (data: number[][], selectedChannels: number[], columns?: string[]): string[] => {
     // Files with their own columns (accelerometer) are stored row by row as
     // written: Counter followed by those columns.
     if (columns) {
-        const lines = data
+        return data
             .filter((item) => Array.isArray(item) && item.length > 0)
             .map((item: number[]) => item.join(","));
-        return [["Counter", ...columns].join(","), ...lines].join("\n");
     }
 
-    // Generate the header dynamically for the selected channels
-    const header = ["Counter", ...selectedChannels.map((channel) => `Channel${channel}`)];
-
-    const rows = data
+    return data
         .filter((item, index) => {
             if (!item || !Array.isArray(item) || item.length === 0) {
                 console.warn(`Skipping invalid data at index ${index}:`, item);
@@ -303,9 +208,24 @@ const convertToCSV = (data: any[], selectedChannels: number[], columns?: string[
                 .map((field) => (field !== undefined && field !== null ? JSON.stringify(field) : ""))
                 .join(",");
         });
+};
 
-    const csvContent = [header.join(","), ...rows].join("\n");
-    return csvContent;
+// Format one chunk at a time so the archive retains CSV, not every raw row.
+const readCSV = async (chunks: IDBObjectStore, metadata: FileMetadata, selectedChannels: number[]) => {
+    const { filename, columns, totalChunks, totalRecords } = metadata;
+    if (!totalRecords) throw new Error(`No data found for '${filename}'.`);
+    const header = columns ?? selectedChannels.map(channel => `Channel${channel}`);
+    const parts = [['Counter', ...header].join(',')];
+    let count = 0;
+    for (let i = 0; i < totalChunks; i++) {
+        const chunk = await resultOf(chunks.get([filename, i]));
+        if (!Array.isArray(chunk?.data)) throw new Error(`Incomplete data for '${filename}'.`);
+        count += chunk.data.length;
+        const rows = csvRows(chunk.data, selectedChannels, columns);
+        if (rows.length) parts.push(rows.join('\n'));
+    }
+    if (count !== totalRecords) throw new Error(`Incomplete data for '${filename}'.`);
+    return parts.join('\n');
 };
 
 // Folder a recording file goes in: its name without ".csv" and without the
@@ -317,27 +237,25 @@ const recordingFolderName = (filename: string) =>
 
 // Function to save all data as a ZIP file
 const saveAllDataAsZip = async (db: IDBDatabase, selectedChannels: number[]): Promise<Blob> => {
-    const files = await getFileCountFromIndexedDB(db);
-    if (!files.length) throw new Error("No data available to download.");
     const zip = new JSZip();
-    for (const filename of files) {
-        // Never report a successful archive if a file could not be read.
-        const csv = await readCSV(db, filename, selectedChannels);
-        zip.folder(recordingFolderName(filename))!.file(filename, csv);
-    }
+    // The file list and every entry must share a snapshot, even across tabs.
+    await recordingTransaction(db, 'readonly', async (files, chunks) => {
+        const entries: FileMetadata[] = await resultOf(files.getAll());
+        if (!entries.length) throw new Error("No data available to download.");
+        for (const entry of entries) {
+            const csv = await readCSV(chunks, entry, selectedChannels);
+            zip.folder(recordingFolderName(entry.filename))!.file(entry.filename, csv);
+        }
+    });
     return zip.generateAsync({ type: "blob" });
 };
 
-const readCSV = async (db: IDBDatabase, filename: string, selectedChannels: number[]) => {
-    const metadata = await getFileMetadata(db, filename);
-    if (!metadata.totalRecords) throw new Error(`No data found for '${filename}'.`);
-    const content = await readFileData(db, filename);
-    if (content.length !== metadata.totalRecords) throw new Error(`Incomplete data for '${filename}'.`);
-    return convertToCSV(content, selectedChannels, metadata.columns);
-};
-
 const saveDataByFilename = async (db: IDBDatabase, filename: string, selectedChannels: number[]) => {
-    const csv = await readCSV(db, filename, selectedChannels);
+    const csv = await recordingTransaction(db, 'readonly', async (files, chunks) => {
+        const metadata = await resultOf(files.get(filename));
+        if (!metadata) throw new Error(`No data found for '${filename}'.`);
+        return readCSV(chunks, metadata, selectedChannels);
+    });
     return new Blob([csv], { type: "text/csv;charset=utf-8" });
 };
 
@@ -355,7 +273,7 @@ const renameRecording = async (
     if (!base || !newBase || !Array.isArray(files)) throw new Error('The old and the new recording name are required.');
     if (base === newBase) return files;
 
-    return mutateRecording(db, async (metadata, chunks) => {
+    return recordingTransaction(db, 'readwrite', async (metadata, chunks) => {
         const existing = new Map<string, FileMetadata>();
         for (const filename of files) {
             if (!filename.startsWith(base)) throw new Error(`Invalid file for '${base}'.`);
