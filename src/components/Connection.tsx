@@ -625,14 +625,22 @@ const Connection: React.FC<ConnectionProps> = ({
         if (reply?.allData) setDatasets(reply.allData);
     };
 
-    const downloadRecording = async (filename?: string, useSelection = false) => {
+    const downloadRecording = async (filename?: string, mode: 'all' | 'selection' | 'recovery' = 'all') => {
         if (isRecordingRef.current) {
             toast.warning("Stop recording before downloading files.");
             return;
         }
+        if (mode === 'recovery') {
+            const reply = await requestRecording('saveRecoveryZip');
+            if (reply?.blob) {
+                saveAs(reply.blob, 'ChordsWeb-RECOVERY-incomplete.zip');
+                toast.warning('Recovery may be incomplete. See RECOVERY.json for stored chunk order and metadata.');
+            }
+            return;
+        }
         const channels = FFTDeviceConnected || ECGDeviceConnected ? [selectedChannel] : selectedChannels;
         const reply = await requestRecording(filename ? 'saveDataByFilename' : 'saveAsZip', {
-            filename, selectedChannels: useSelection ? channels : undefined,
+            filename, selectedChannels: mode === 'selection' ? channels : undefined,
         });
         if (reply?.blob) {
             saveAs(reply.blob, filename ?? 'ChordsWeb.zip');
@@ -2192,7 +2200,7 @@ const Connection: React.FC<ConnectionProps> = ({
 
                                                     <div className="flex space-x-2">
                                                         {!/-Accel(?:-\d+)?\.csv$/i.test(dataset) && (
-                                                            <Button onClick={() => downloadRecording(dataset, true)} variant="outline">
+                                                            <Button onClick={() => downloadRecording(dataset, 'selection')} variant="outline">
                                                                 Selected channels
                                                             </Button>
                                                         )}
@@ -2221,6 +2229,10 @@ const Connection: React.FC<ConnectionProps> = ({
                                             <p className="text-base ">No datasets available</p>
                                         )}
                                         </div>
+                                        <Button variant="outline" className="w-full"
+                                            onClick={() => downloadRecording(undefined, 'recovery')}>
+                                            Read-only recovery ZIP · may be incomplete
+                                        </Button>
                                         {/* Download all as ZIP and delete all options */}
                                         {datasets.length > 0 && (
                                             <div className="flex justify-between mt-4">

@@ -165,6 +165,15 @@ test('only an explicit selection download sends live channels', () => {
     const { ui, messages } = mount();
     ui.downloadRecording('Wide.csv');
     ui.downloadRecording();
-    ui.downloadRecording('Wide.csv', true);
+    ui.downloadRecording('Wide.csv', 'selection');
     assert.deepEqual(messages.map(m => m.selectedChannels), [undefined, undefined, [1]]);
+});
+
+test('recovery requests a distinct, clearly named download', async () => {
+    const { ui, messages, downloads } = mount();
+    const pending = ui.downloadRecording(undefined, 'recovery');
+    assert.equal(messages[0].action, 'saveRecoveryZip');
+    ui.workerRef.current.onmessage({ data: { requestId: messages[0].requestId, blob: 'archive' } });
+    await pending;
+    assert.deepEqual(downloads, [['archive', 'ChordsWeb-RECOVERY-incomplete.zip']]);
 });

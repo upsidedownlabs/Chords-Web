@@ -10,7 +10,7 @@ self.onmessage = ({ data: message }) => {
         const { action, requestId, filename } = message;
         let db: IDBDatabase | undefined;
         try {
-            db = await openIndexedDB();
+            db = await openIndexedDB(action === 'saveRecoveryZip');
             const result = await handleMessage(db, message);
             self.postMessage({ requestId, action, filename, success: true, ...result });
         } catch (error) {
@@ -30,6 +30,8 @@ const handleMessage = async (db: IDBDatabase, message: MessageEvent['data']) => 
             break;
         case 'getFileCountFromIndexedDB':
             return { allData: await getFileCountFromIndexedDB(db) };
+        case 'saveRecoveryZip':
+            return { blob: await saveRecoveryZip(db) };
         case 'saveAsZip':
             return { blob: await saveAllDataAsZip(db, selectedChannels) };
         case 'saveDataByFilename':
@@ -67,11 +69,16 @@ interface FileMetadata {
 }
 
 // Function to open IndexedDB
-const openIndexedDB = async (): Promise<IDBDatabase> => {
+const openIndexedDB = async (existingOnly = false): Promise<IDBDatabase> => {
     return new Promise((resolve, reject) => {
-        const request = indexedDB.open("ChordsRecordings", 3); // Version bump
+        const request = indexedDB.open("ChordsRecordings", existingOnly ? undefined : 3);
 
         request.onupgradeneeded = (event) => {
+            if (existingOnly) {
+                request.transaction?.abort();
+                reject(new Error('No recording database to recover.'));
+                return;
+            }
             const db = (event.target as IDBOpenDBRequest).result;
 
             // Create metadata store
@@ -168,6 +175,16 @@ const writeToIndexedDB = (db: IDBDatabase, data: number[][], filename: string, c
         files.put(metadata);
     });
 
+const validateRow = (row: number[], filename: string, width?: number) => {
+    if (!Array.isArray(row) || row.length < 2 || (width !== undefined && width !== row.length)) {
+        throw new Error(`Invalid row or inconsistent columns in '${filename}'.`);
+    }
+    for (const value of row) {
+        if (!Number.isFinite(value)) throw new Error(`Invalid sample in '${filename}'.`);
+    }
+    return row.length;
+};
+
 // Only a deliberate export selection projects signal rows. The current
 // device/view cannot describe earlier sessions or accelerometer files.
 const readCSV = async (chunks: IDBObjectStore, metadata: FileMetadata, selectedChannels?: number[]) => {
@@ -180,23 +197,18 @@ const readCSV = async (chunks: IDBObjectStore, metadata: FileMetadata, selectedC
     const selection = columns ? undefined : selectedChannels;
     const parts: string[] = [];
     let count = 0;
-    let width = columns?.length;
+    let width = columns ? columns.length + 1 : undefined;
     for (let i = 0; i < totalChunks; i++) {
         const chunk = await resultOf(chunks.get([filename, i]));
         if (!Array.isArray(chunk?.data) || !chunk.data.length) throw new Error(`Incomplete data for '${filename}'.`);
         const rows: string[] = [];
         for (const row of chunk.data) {
-            if (!Array.isArray(row) || row.length < 2) throw new Error(`Invalid row in '${filename}'.`);
-            for (const value of row) {
-                if (!Number.isFinite(value)) throw new Error(`Invalid sample in '${filename}'.`);
-            }
-            width ??= row.length - 1;
-            if (row.length !== width + 1) throw new Error(`Inconsistent columns in '${filename}'.`);
+            width = validateRow(row, filename, width);
             if (!count) {
                 if (selection && (!selection.length || selection.some(n => !Number.isInteger(n) || n < 1 || n >= row.length))) {
                     throw new Error(`Selected channels unavailable in '${filename}'. Download all channels instead.`);
                 }
-                const header = columns ?? (selection ?? Array.from({ length: width }, (_, j) => j + 1))
+                const header = columns ?? (selection ?? Array.from({ length: width - 1 }, (_, j) => j + 1))
                     .map(n => `Channel${n}`);
                 parts.push(['Counter', ...header].join(','));
             }
@@ -215,6 +227,39 @@ const readCSV = async (chunks: IDBObjectStore, metadata: FileMetadata, selectedC
 // "-Accel" ("X-Accel-1.csv"), which still maps to "X-1".
 const recordingFolderName = (filename: string) =>
     filename.replace(/\.csv$/i, "").replace(/-Accel(?=(-\d+)?$)/, "");
+
+// Recovery is a separate, opt-in raw snapshot. Do not join across gaps,
+// assume an orphan's schema, or use stored filenames as archive paths.
+const saveRecoveryZip = async (db: IDBDatabase) => {
+    const zip = new JSZip();
+    await recordingTransaction(db, 'readonly', async (files, chunks) => {
+        const metadata: FileMetadata[] = await resultOf(files.getAll());
+        const keys = await resultOf(chunks.getAllKeys());
+        if (!keys.length) throw new Error('No stored chunks to recover.');
+        // JSZip writes classic ZIP (one entry per chunk plus the manifest).
+        if (keys.length >= 65534) throw new Error('Too many chunks for one recovery ZIP.');
+        const entries: { filename: string; chunkIndex: number; rows: number; path: string }[] = [];
+        for (const key of keys) {
+            const { filename, chunkIndex, data } = await resultOf(chunks.get(key));
+            if (!Array.isArray(data) || !data.length) throw new Error(`Unreadable chunk in '${filename}'.`);
+            const path = `chunk-${entries.length + 1}.csv`;
+            const rows = [];
+            let width: number | undefined;
+            for (const row of data) {
+                width = validateRow(row, filename, width);
+                rows.push(row.join(','));
+            }
+            const header = Array.from({ length: data[0].length }, (_, i) => i ? `Value${i}` : 'Counter');
+            zip.file(path, [header.join(','), ...rows].join('\n'));
+            entries.push({ filename, chunkIndex, rows: rows.length, path });
+        }
+        zip.file('RECOVERY.json', JSON.stringify({
+            warning: 'Read-only recovery. Rows may be incomplete. Metadata is unverified; values are in stored order.',
+            metadata, chunks: entries,
+        }, null, 2));
+    });
+    return zip.generateAsync({ type: 'blob' });
+};
 
 // Function to save all data as a ZIP file
 const saveAllDataAsZip = async (db: IDBDatabase, selectedChannels?: number[]): Promise<Blob> => {

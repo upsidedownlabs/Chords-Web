@@ -257,3 +257,49 @@ integration('ZIP refuses unlisted orphan chunks; healthy individual CSV remains 
     assert.equal((await send('saveAsZip')).success, false);
     assert.equal((await send('saveDataByFilename', { filename: 'A.csv' })).success, true);
 });
+
+integration('explicit recovery includes orphan and mismatched rows in key order, read-only', async t => {
+    const { send, db } = await legacyFixture(t, (files, chunks) => {
+        files.put({ filename: 'A.csv', totalChunks: 1, totalRecords: 2 });
+        chunks.add({ filename: 'A.csv', chunkIndex: 5, data: [[2, 30], [3, 40]] });
+        chunks.add({ filename: 'Lost.csv', chunkIndex: 1, data: [[7, 1, 2, 3]] });
+    });
+    const snapshot = () => {
+        const tx = db.transaction(['FileMetadata', 'DataChunks']);
+        return Promise.all(['FileMetadata', 'DataChunks'].map(name => new Promise((resolve, reject) => {
+            const req = tx.objectStore(name).getAll();
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error);
+        })));
+    };
+    const before = await snapshot();
+    const transactions = t.mock.method(idb.IDBDatabase.prototype, 'transaction');
+    const reply = await send('saveRecoveryZip');
+    assert.ok(reply.success, reply.error);
+    assert.deepEqual(transactions.mock.calls.map(c => c.result.mode), ['readonly']);
+    assert.deepEqual(await snapshot(), before);
+    const zip = await JSZip.loadAsync(await reply.blob.arrayBuffer());
+    const manifest = JSON.parse(await zip.file('RECOVERY.json').async('string'));
+    assert.match(manifest.warning, /incomplete/i);
+    assert.equal(manifest.metadata[0].totalRecords, 2);
+    assert.deepEqual(manifest.chunks.map(c => [c.filename, c.chunkIndex, c.rows]), [
+        ['A.csv', 0, 1], ['A.csv', 5, 2], ['Lost.csv', 1, 1],
+    ]);
+    assert.deepEqual(await Promise.all(manifest.chunks.map(c => zip.file(c.path).async('string'))), [
+        'Counter,Value1\n0,10', 'Counter,Value1\n2,30\n3,40', 'Counter,Value1,Value2,Value3\n7,1,2,3',
+    ]);
+    assert.equal((await send('saveAsZip')).success, false);
+});
+
+integration('recovery works with orphan rows alone and no metadata', async t => {
+    const { send } = await legacyFixture(t, files => files.clear());
+    assert.deepEqual((await send('getFileCountFromIndexedDB')).allData, []);
+    assert.equal((await send('saveRecoveryZip')).success, true);
+});
+
+integration('recovery never creates a missing database', async () => {
+    const factory = new idb.IDBFactory();
+    const reply = await worker(factory)('saveRecoveryZip');
+    assert.equal(reply.success, false);
+    assert.deepEqual(await factory.databases(), []);
+});
