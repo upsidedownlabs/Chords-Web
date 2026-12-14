@@ -10,6 +10,9 @@ export function decodeImu(value: DataView) {
 export const ACCEL_DISPLAY_RANGE_G = 2;
 const scale = (raw: number) => raw / (16384 * ACCEL_DISPLAY_RANGE_G);
 
+const nearestRate = (measured: number) => [10, 25, 50, 100, 200, 400].reduce((best, r) =>
+    Math.abs(r - measured) < Math.abs(best - measured) ? r : best);
+
 export class AccelClock {
     private queue: (number[] | null)[] = [];
     private current: number[] | null = null;
@@ -21,6 +24,8 @@ export class AccelClock {
     private lastArrival?: number;
     private start?: number;
     private count = 0;
+    private longestMs = 0;
+    private longestRows = 0;
 
     receive(rows: ImuRow[], now: number) {
         let dropped = 0;
@@ -33,15 +38,26 @@ export class AccelClock {
             this.start = undefined;
             this.count = 0;
         }
+        if (this.start === undefined) {
+            this.start = now;
+            this.longestMs = 0;
+        } else {
+            const interval = now - this.lastArrival!;
+            if (interval > this.longestMs) {
+                this.longestMs = interval;
+                this.longestRows = rows.length;
+            }
+            this.count += rows.length;
+        }
         this.lastArrival = now;
-        if (this.start === undefined) this.start = now;
-        else this.count += rows.length;
         const elapsed = now - this.start;
-        if (elapsed >= 1000) {
-            const measured = this.count * 1000 / elapsed;
-            const rate = [10, 25, 50, 100, 200, 400].reduce((best, r) =>
-                Math.abs(r - measured) < Math.abs(best - measured) ? r : best);
-            if (rate !== this.rate) {
+        const rest = elapsed - this.longestMs;
+        if (elapsed >= 1000 && rest > 0) {
+            const rate = nearestRate(this.count * 1000 / elapsed);
+            // A single late notification can mimic a lower ODR. Require the
+            // other intervals to support the same slowdown.
+            if (rate > this.rate || (rate < this.rate &&
+                nearestRate((this.count - this.longestRows) * 1000 / rest) === rate)) {
                 // Never replay an old backlog on a new time scale.
                 dropped = this.queue.filter(Boolean).length;
                 this.queue = [];
@@ -50,10 +66,13 @@ export class AccelClock {
             }
             this.start = now;
             this.count = 0;
+            this.longestMs = 0;
         }
         // The Band recorder documents an in-packet counter, not a shared EMG clock.
         rows.forEach(([counter, x, y, z], i) => {
-            if (i && counter !== (rows[i - 1][0] + 1) % 256) this.queue.push(null);
+            const delta = i ? (counter - rows[i - 1][0] + 256) % 256 : 1;
+            const gaps = delta > 0 && delta < 128 ? delta - 1 : 1;
+            for (let j = 0; j < gaps; j++) this.queue.push(null);
             this.queue.push([scale(x), scale(y), scale(z)]);
         });
         const limit = Math.max(32, Math.ceil(this.rate / 2));

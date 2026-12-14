@@ -26,6 +26,45 @@ test('400 Hz motion stays current on a 250 Hz plot after rate detection', () => 
     }
 });
 
+test("missing notifications do not turn 100 Hz motion into 50 Hz", () => {
+    const clock = new AccelClock();
+    for (const ms of [0, 200, 400, 600]) {
+        clock.receive(burst(20), ms);
+        ticks(clock, 200);
+    }
+    assert.ok(ticks(clock, 400).every(x => x === null));
+    clock.receive(burst(20), 1200);
+    assert.deepEqual(ticks(clock, 11), [...Array(10).fill(1 / 32768), 2 / 32768]);
+});
+
+test("forward IMU gaps retain elapsed periods; ambiguous jumps break once", () => {
+    const clock = new AccelClock();
+    clock.receive([0, 3, 3, 2, 130].map((c, i) => [c, i + 1, 0, 0]), 0);
+    assert.deepEqual(ticks(clock, 100), [1, null, null, 2, null, 3, null, 4, null, 5]
+        .flatMap(x => Array(10).fill(x === null ? null : x / 32768)));
+});
+
+test("every supported IMU and signal rate displays the latest due row after detection", () => {
+    for (const imu of [10, 25, 50, 100, 200, 400]) {
+        for (const signal of [250, 500, 1000]) {
+            const clock = new AccelClock();
+            const rows = burst(imu / 5);
+            for (let ms = 0; ms <= 1000; ms += 200) {
+                clock.receive(rows, ms);
+                ticks(clock, signal / 5, signal);
+            }
+            // Drain any break inserted when discarding the pre-detection backlog.
+            ticks(clock, 2, signal);
+            for (let ms = 1200; ms <= 3000; ms += 200) {
+                assert.equal(clock.receive(rows, ms), 0);
+                const expected = Array.from({ length: signal / 5 }, (_, i) =>
+                    (1 + Math.floor(i * imu / signal)) / 32768);
+                assert.deepEqual(ticks(clock, signal / 5, signal), expected, `${imu} Hz on ${signal} Hz`);
+            }
+        }
+    }
+});
+
 test("FIFO bursts start immediately, hold for exactly one period and expire", () => {
     const clock = new AccelClock();
     assert.deepEqual(ticks(clock, 2), [null, null]);
