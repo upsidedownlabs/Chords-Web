@@ -82,7 +82,7 @@ export function createRateDetector(start: number, locked?: number, preview?: (ra
 export function cachedBleRate(id?: string): number {
     if (id) {
         try {
-            const rate = Number(localStorage.getItem(`chords:ble-rate:${id}`));
+            const rate = Number(localStorage.getItem(`chords:ble-rate-v2:${id}`));
             if (Number.isSafeInteger(rate) && rate > 0) return rate;
         } catch { /* Storage is optional. */ }
     }
@@ -92,7 +92,7 @@ export function cachedBleRate(id?: string): number {
 export function rememberBleRate(id: string | undefined, rate: number): void {
     if (!id || !Number.isSafeInteger(rate) || rate <= 0) return;
     try {
-        localStorage.setItem(`chords:ble-rate:${id}`, String(rate));
+        localStorage.setItem(`chords:ble-rate-v2:${id}`, String(rate));
     } catch { /* The live measurement still applies. */ }
 }
 // One clock per stream. Check every row, but time only completed reads.

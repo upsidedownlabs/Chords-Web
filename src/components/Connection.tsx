@@ -5,7 +5,7 @@ import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { EXGFilter, Notch, HighPassFilter, isFilterAvailable } from './filters';
 import { BleNotifications } from './bleNotifications';
-import { cachedBleRate, createRateDetector, rememberBleRate } from './bleRate';
+import { cachedBleRate, createSignalMonitor, rememberBleRate } from './bleRate';
 import { MAX_REPFORGE_CHANNELS } from './RepForge';
 import { useTheme } from "next-themes";
 import { useRouter } from "next/navigation"; // Import useRouter
@@ -592,10 +592,11 @@ const Connection: React.FC<ConnectionProps> = ({
     };
 
     const displayErrorRef = useRef(false);
-    const deliverSignal = (row: number[]) => {
+    const recordRawRef = useRef(false);
+    const deliverSignal = (row: number[], raw?: number[]) => {
         // Save all channels before routing to the current view. A lost graphics
         // context must not abort a serial read or the rest of a BLE batch.
-        if (isRecordingRef.current) recordRow(row.slice());
+        if (isRecordingRef.current) recordRow(raw ?? row.slice());
         try {
             datastream(row);
             displayErrorRef.current = false;
@@ -1151,10 +1152,12 @@ const Connection: React.FC<ConnectionProps> = ({
         }
         lastBleCounter.current = sampleCounter;
         const channelData = [sampleCounter];
+        const raw = isRecordingRef.current && recordRawRef.current ? [sampleCounter] : undefined;
 
         for (let channel = 0; channel < config.maxChannels; channel++) {
             const sample = dataView.getInt16(1 + (channel * 2), false);
-            channelData.push(
+            raw?.push(sample);
+            channelData.push(!samplingrateref.current ? sample :
                 notchFiltersRef.current[channel].process(
                     EXGFiltersRef.current[channel].process(
                         onehighRef.current[channel].process(sample, appliedHPFiltersRef.current[channel] || 0),
@@ -1165,11 +1168,11 @@ const Connection: React.FC<ConnectionProps> = ({
             );
         }
 
-        deliverSignal(channelData);
+        deliverSignal(channelData, raw);
     }, [
         canvasElementCountRef.current, selectedChannels, timeBase
     ]);
-    function handleNotification(event: Event): number {
+    function handleNotification(event: Event, sample: (counter: number) => void): number {
         const target = event.target as BluetoothRemoteGATTCharacteristicExtended;
         if (!target.value) {
             return 0;
@@ -1181,6 +1184,7 @@ const Connection: React.FC<ConnectionProps> = ({
         // accept any whole number of samples.
         if (value.byteLength > 0 && value.byteLength % config.sampleLength === 0) {
             for (let i = 0; i < value.byteLength; i += config.sampleLength) {
+                sample(value.getUint8(i));
                 processSample(new DataView(value.buffer, value.byteOffset + i, config.sampleLength));
             }
             return value.byteLength / config.sampleLength;
@@ -1286,8 +1290,8 @@ const Connection: React.FC<ConnectionProps> = ({
 
             resetSessionFilters(channelCount, imu !== null);
             const initialRate = cachedBleRate(device.id);
-            setupBleFilters(channelCount, initialRate);
-            samplingrateref.current = initialRate;
+            // The device hint and early estimates are display scales only.
+            samplingrateref.current = 0;
             setCurrentSamplingRate(initialRate);
             setRatePending(true);
             lastBleCounter.current = null;
@@ -1321,35 +1325,25 @@ const Connection: React.FC<ConnectionProps> = ({
             // Always validate the hint afresh. Start timing with actual data,
             // not GATT setup or the completion of the START write.
             let lastData = performance.now();
-            let measure: ReturnType<typeof createRateDetector> | undefined;
-            let pending = true;
-            const applyRate = (rate: number) => {
-                if (rate === samplingrateref.current) return;
-                samplingrateref.current = rate;
-                setupBleFilters(channelCount, rate);
-                setCurrentSamplingRate(rate);
-            };
-            const preview = (rate: number) => {
-                // Don't perturb a good hint for a small provisional difference.
-                if (Math.abs(rate - initialRate) > initialRate * 0.05) applyRate(rate);
-            };
+            let displayRate = initialRate;
+            const monitor = createSignalMonitor(undefined, rate => {
+                if (Math.abs(rate - initialRate) > initialRate * 0.05) {
+                    displayRate = rate;
+                    setCurrentSamplingRate(rate);
+                }
+            });
             await stream.subscribe(dataChar, event => {
                 if (bleRef.current !== stream) return;
                 const now = performance.now();
-                const rows = handleNotification(event);
-                if (!rows) return;
-                const stalled = now - lastData > 3000;
+                if (!handleNotification(event, monitor.sample)) return;
                 lastData = now;
-                if (!measure || stalled) {
-                    measure = createRateDetector(now, pending ? undefined : samplingrateref.current,
-                        !measure && pending ? preview : undefined);
-                    return;
-                }
-                const rate = measure(rows, now);
-                if (rate === null || (!pending && rate === samplingrateref.current)) return;
-                applyRate(rate);
+                const rate = monitor.finish(now);
+                if (rate === null) return;
+                setupBleFilters(channelCount, rate);
+                samplingrateref.current = rate;
+                if (rate !== displayRate) setCurrentSamplingRate(rate);
+                displayRate = rate;
                 rememberBleRate(device.id, rate);
-                pending = false;
                 setRatePending(false);
             });
             if (bleRef.current !== stream) return;
@@ -1667,6 +1661,8 @@ const Connection: React.FC<ConnectionProps> = ({
 
         } else {
             // Start a new recording session
+            // Fix the saved representation at Record, independent of live DSP startup.
+            recordRawRef.current = !samplingrateref.current;
             isRecordingRef.current = true;
             recordingRowsRef.current = [];
             recordingStartTimeRef.current = Date.now();
@@ -1854,7 +1850,7 @@ const Connection: React.FC<ConnectionProps> = ({
         </>
     );
 
-    const bypassed = isDeviceConnected && (
+    const bypassed = isDeviceConnected && !ratePending && (
         Object.values(appliedEXGFiltersRef.current).some(mode => !isFilterAvailable('exg', mode, currentSamplingRate)) ||
         Object.values(appliedFiltersRef.current).some(mode => !isFilterAvailable('notch', mode, currentSamplingRate)) ||
         Object.values(appliedHPFiltersRef.current).some(mode => !isFilterAvailable('highpass', mode, currentSamplingRate))
@@ -1864,7 +1860,8 @@ const Connection: React.FC<ConnectionProps> = ({
         <div className="flex-none items-center justify-center pb-4 bg-g min-w-0">
             {isDeviceConnected && (
                 <div role="status" className="text-center text-xs text-muted-foreground pb-1">
-                    {ratePending ? 'Estimating sample rate…' : `${currentSamplingRate} SPS`}
+                    {ratePending ? 'Estimating sample rate… Live filters paused.' : `${currentSamplingRate} SPS`}
+                    {isRecordingRef.current && recordRawRef.current && ' · Recording unfiltered signal.'}
                     {bypassed && ' · Sample rate too low for a selected filter. That filter is bypassed.'}
                 </div>
             )}

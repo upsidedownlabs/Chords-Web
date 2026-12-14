@@ -1,0 +1,102 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
+const ts = require('typescript');
+
+// Run the actual handlers and filters against a controlled transport clock.
+function mount(storage = new Map()) {
+    const compile = source => ts.transpileModule(source, { fileName: 'Connection.tsx', compilerOptions: {
+        jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
+    } }).outputText;
+    const source = readFileSync('src/components/Connection.tsx', 'utf8');
+    const body = source.slice(0, source.indexOf('    const viewControls =')).replaceAll('import.meta.url', "'https://localhost/'");
+    const code = compile(body + `return { connectBLE, disconnect, DATA_CHAR_UUID, handleRecord,
+        samplingrateref, readerRef, readData, isDeviceConnectedRef, maxCanvasElementCountRef,
+        detectedBitsRef, mountedRef }; }; export default Connection;`);
+    const noop = () => {};
+    const hooks = { useState: v => [v, noop], useRef: current => ({ current }), useEffect: noop,
+        useCallback: fn => fn, useReducer: () => [0, noop] };
+    const mocks = { ...hooks, default: hooks, useTheme: () => ({}), useRouter: noop,
+        toast: { message: noop, error: assert.fail, success: noop } };
+    const modules = {};
+    for (const name of ['bleRate.ts', 'bleNotifications.ts', 'filters.tsx']) {
+        const mod = modules['./' + name.split('.')[0]] = {};
+        new Function('exports', 'localStorage', compile(readFileSync('src/components/' + name, 'utf8')))(mod, {
+            getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v),
+        });
+    }
+    class Characteristic extends EventTarget {
+        async startNotifications() {}
+        async stopNotifications() {}
+        async writeValue() {}
+    }
+    const data = new Characteristic();
+    const gatt = { connected: true, connect() { return this; }, disconnect: noop,
+        getPrimaryService() { return this; },
+        getCharacteristic(id) { return id === ui.DATA_CHAR_UUID ? data : new Characteristic(); } };
+    const nav = { bluetooth: { requestDevice: () => ({ id: 'A', name: 'NPG', gatt }) } };
+    const rows = [], saved = [], rates = [], mod = {};
+    const clock = { time: 0, now() { return this.time; } };
+    class Worker {
+        addEventListener() {}
+        postMessage(msg) { if (msg.action === 'write') saved.push(...msg.data); }
+    }
+    new Function('exports', 'require', 'navigator', 'Worker', 'setInterval', 'performance', code)(mod,
+        id => modules[id] ?? mocks, nav, Worker, noop, clock);
+    const ui = mod.default(new Proxy({ selectedChannels: [1], datastream: row => rows.push(row),
+        setCurrentSamplingRate: r => rates.push(r) }, { get: (obj, k) => obj[k] ?? noop }));
+    ui.mountedRef.current = true;
+    let counter = 0;
+    function emit(skip = 0) {
+        clock.time += 20 + skip * 2;
+        counter += skip;
+        data.value = new DataView(new ArrayBuffer(70));
+        for (let i = 0; i < 10; i++) {
+            data.value.setUint8(7 * i, counter++);
+            data.value.setInt16(7 * i + 1, 1234);
+        }
+        data.dispatchEvent(new Event('characteristicvaluechanged'));
+    }
+    return { ui, clock, emit, rates, rows, saved };
+}
+
+test('startup recording stays raw through lock while live filters start on confirmation', async () => {
+    const { ui, emit, rows, saved, rates } = mount();
+    await ui.connectBLE();
+    await ui.handleRecord();
+    for (let i = 0; i < 50; i++) emit();
+    assert.deepEqual(rates, [125, 500]);
+    assert.ok(rows.every(row => row[1] === 1234));
+    for (let i = 0; i < 200; i++) emit();
+    await ui.handleRecord();
+    assert.equal(ui.samplingrateref.current, 500);
+    assert.notEqual(rows.at(-1)[1], 1234);
+    assert.equal(saved.length, 2500);
+    assert.ok(saved.every(row => row[1] === 1234));
+    await ui.handleRecord();
+    emit();
+    await ui.handleRecord();
+    assert.deepEqual(saved.slice(2500), rows.slice(2500));
+    await ui.disconnect();
+});
+test('old throughput cache is ignored; missing alternate notifications never seed a reconnect', async () => {
+    const storage = new Map([['chords:ble-rate:A', '250']]);
+    const { ui, emit, rates } = mount(storage);
+    await ui.connectBLE();
+    assert.deepEqual(rates, [125]);
+    for (let i = 0; i < 110; i++) emit(10);
+    assert.deepEqual(rates, [125, 500]);
+    assert.equal(ui.samplingrateref.current, 0);
+    await ui.disconnect();
+    const next = mount(storage);
+    await next.ui.connectBLE();
+    assert.deepEqual(next.rates, [125]);
+    for (let i = 0; i < 220; i++) next.emit();
+    assert.equal(next.ui.samplingrateref.current, 500);
+    await next.ui.disconnect();
+    const cached = mount(storage);
+    await cached.ui.connectBLE();
+    assert.deepEqual(cached.rates, [500]);
+    assert.equal(cached.ui.samplingrateref.current, 0);
+    await cached.ui.disconnect();
+});
