@@ -97,6 +97,15 @@ test('pending display rows are cleared before the first notification and after d
     assert.deepEqual(resets, [0, rows.length]);
 });
 
+test('a confirmed GATT disconnect does not wait for the silence timeout', async () => {
+    const { ui, server, timers } = mount();
+    await ui.connectBLE();
+    server.connected = false;
+    timers[0]();
+    assert.equal(ui.bleRef.current, null);
+    await ui.disconnect();
+});
+
 test('a pending stop blocks reconnect to the same server and double clicks open one picker', async () => {
     const { ui, bluetooth, server } = mount();
     const stop = deferred();

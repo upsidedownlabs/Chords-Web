@@ -1144,7 +1144,9 @@ const Connection: React.FC<ConnectionProps> = ({
         for (let channel = 0; channel < config.maxChannels; channel++) {
             const sample = dataView.getInt16(1 + (channel * 2), false);
             raw?.push(sample);
-            channelData.push(!samplingrateref.current ? sample :
+            // Match the 12-bit EXG bypass scale before DSP has a measured rate.
+            // The recording path above keeps the original signed ADC counts.
+            channelData.push(!samplingrateref.current ? sample / 2048 :
                 notchFiltersRef.current[channel].process(
                     EXGFiltersRef.current[channel].process(
                         onehighRef.current[channel].process(sample, appliedHPFiltersRef.current[channel] || 0),
@@ -1369,7 +1371,7 @@ const Connection: React.FC<ConnectionProps> = ({
                 disconnectIntervalRef.current = null;
             }
             disconnectIntervalRef.current = setInterval(() => {
-                if (bleRef.current === stream && performance.now() - lastData >= 5000) {
+                if (bleRef.current === stream && (!server.connected || performance.now() - lastData >= 5000)) {
                     void disconnect();
                 }
             }, 1000);

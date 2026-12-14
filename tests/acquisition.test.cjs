@@ -69,7 +69,7 @@ test('startup recording stays raw through lock while live filters start on confi
     await ui.handleRecord();
     for (let i = 0; i < 50; i++) emit();
     assert.deepEqual(rates, [125, 500]);
-    assert.ok(rows.every(row => row[1] === 1234));
+    assert.ok(rows.every(row => row[1] === 1234 / 2048), '12-bit samples must fit the WebGL axis before lock');
     for (let i = 0; i < 200; i++) emit();
     await ui.handleRecord();
     assert.equal(ui.samplingrateref.current, 500);
