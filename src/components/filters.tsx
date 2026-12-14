@@ -6,8 +6,53 @@
 // https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.butter.html
 // https://courses.ideate.cmu.edu/16-223/f2020/Arduino/FilterDemos/filter_gen.py
 //
-// Note:
-// filter_gen.py provides C/C++ type functions which we have converted to TS
+// Only full bands strictly below Nyquist can be used. Mode 0 is bypass.
+const exgCutoffs = [0, 30, 10, 45, 70]; // ECG, EOG, EEG, EMG
+const notchCenters = [0, 50, 60];
+type FilterKind = 'highpass' | 'exg' | 'notch';
+
+export function isFilterAvailable(kind: FilterKind, type: number, rate: number): boolean {
+    if (type === 0) return true;
+    if (!Number.isFinite(rate) || !Number.isInteger(type)) return false;
+    switch (kind) {
+        case 'highpass': return type === 1 && rate > 0.2;
+        case 'exg': return rate > 2 * exgCutoffs[type];
+        case 'notch': return rate > 2 * (notchCenters[type] + 2);
+        default: return false;
+    }
+}
+
+// Match the original generated sections (eight decimal places) only at the
+// original rates. At other rates retain full precision, especially near DC.
+function legacy(rate: number) {
+    return rate === 250 || rate === 500 || rate === 1000;
+}
+
+class Biquad {
+    private z1 = 0;
+    private z2 = 0;
+
+    constructor(private a1: number, private a2: number, private b0: number, private b1: number, rate: number) {
+        if (legacy(rate)) {
+            this.a1 = +a1.toFixed(8);
+            this.a2 = +a2.toFixed(8);
+            this.b0 = +b0.toFixed(8);
+            this.b1 = +b1.toFixed(8);
+        }
+    }
+
+    process(input: number): number {
+        const x = input - this.a1 * this.z1 - this.a2 * this.z2;
+        const output = this.b0 * x + this.b1 * this.z1 + this.b0 * this.z2;
+        if (!Number.isFinite(output)) {
+            this.z1 = this.z2 = 0;
+            return input;
+        }
+        this.z2 = this.z1;
+        this.z1 = x;
+        return output;
+    }
+}
 
 export class HighPassFilter {
     private z1 = 0;
@@ -21,6 +66,7 @@ export class HighPassFilter {
         if (this.currentSamplingRate === rate) return;
         this.currentSamplingRate = rate;
         this.z1 = this.z2 = 0;
+        if (!isFilterAvailable('highpass', 1, rate)) return;
         // Prewarp the 0.1 Hz Butterworth cutoff. Rounded coefficients leaked
         // DC at 250 Hz; keep the exact numerator ratio 1 : -2 : 1.
         const k = Math.tan(Math.PI * 0.1 / rate);
@@ -30,333 +76,106 @@ export class HighPassFilter {
     }
 
     process(input: number, type: number): number {
-        const rate = this.currentSamplingRate;
-        if (rate !== 250 && rate !== 500 && rate !== 1000) {
-            if (!type) return input;
-            throw new Error(`Unsupported sampling rate: ${rate}. Only 250Hz, 500Hz and 1000Hz are supported.`);
-        }
+        if (!Number.isFinite(input)) return 0;
+        if (!isFilterAvailable('highpass', 1, this.currentSamplingRate)) return input;
         // Keep tracking the baseline during bypass.
         const x = input - this.a1 * this.z1 - this.a2 * this.z2;
         const output = this.gain * (x - 2 * this.z1 + this.z2);
+        if (!Number.isFinite(output)) {
+            this.z1 = this.z2 = 0;
+            return input;
+        }
         this.z2 = this.z1;
         this.z1 = x;
-        return type ? output : input;
+        return type === 1 ? output : input;
     }
 }
 
 export class EXGFilter {
     private mode = 0;
-    // Properties to hold the state of the filter
-    private z1: number;
-    private z2: number;
-    private x1: number;
-    private x2: number;
-    private x3: number;
-    private x4: number;
-    private bits: string | null;
-    private bitsPoints: number;
-    private yScale: number;
-    private currentSamplingRate: number;
+    private rate = 0;
+    private yScale = 1;
+    private section?: Biquad;
 
-
-    constructor() {
-        // Initialize state variables
-        this.z1 = 0;
-        this.z2 = 0;
-        this.x1 = 0;
-        this.x2 = 0;
-        this.x3 = 0;
-        this.x4 = 0;
-        this.bits = null;
-        this.bitsPoints = 0;
-        this.yScale = 0;
-        this.currentSamplingRate = 0;
-    }
-    //bits-
-    //1.500 
-    //2.250
-    //TYPE-
-    //1.ECG
-    //2.EOG
-    //3.EEG
-    //4.EMG
-    // function to apply the 
     setbits(bits: string, currentSamplingRate: number): void {
-        if (currentSamplingRate !== this.currentSamplingRate) this.mode = 0;
-        this.currentSamplingRate = currentSamplingRate;
-        this.bits = bits;
-        this.bitsPoints = Math.pow(2, parseInt(bits)
-        ); // Adjust according to your ADC resolution
-        this.yScale = 2 / this.bitsPoints;
+        if (currentSamplingRate !== this.rate) {
+            this.rate = currentSamplingRate;
+            this.mode = 0;
+            this.section = undefined;
+        }
+        const resolution = parseInt(bits, 10);
+        this.yScale = resolution > 0 ? 2 / 2 ** resolution : 1;
     }
 
     process(input: number, type: number): number {
-        // Delay state belongs to one set of coefficients only.
+        if (!Number.isFinite(input)) return 0;
         if (type !== this.mode) {
-            this.z1 = this.z2 = 0;
             this.mode = type;
+            this.section = undefined;
+            if (type && isFilterAvailable('exg', type, this.rate)) {
+                const k = Math.tan(Math.PI * exgCutoffs[type] / this.rate);
+                const gain = 1 / (1 + Math.SQRT2 * k + k * k);
+                const highPass = type === 4;
+                const b0 = highPass ? gain : k * k * gain;
+                this.section = new Biquad(2 * (k * k - 1) * gain,
+                    (1 - Math.SQRT2 * k + k * k) * gain, b0, highPass ? -2 * b0 : 2 * b0, this.rate);
+            }
         }
-        if (!type) return input * this.yScale;
-        let output = input;
-        let chData = 0;
-        switch (this.currentSamplingRate) {
-            //bitsrate 500Hz
-            case 500:
-                switch (type) {
-                    case 1: // ECG Sampling rate: 500.0 Hz, frequency: 30.0 Hz.
-                        // Filter is order 2, implemented as second-order sections (biquads).
-                        this.x1 = output - (-1.47548044 * this.z1) - (0.58691951 * this.z2);
-                        output = 0.02785977 * this.x1 + 0.05571953 * this.z1 + 0.02785977 * this.z2;
-                        this.z2 = this.z1;
-                        this.z1 = this.x1;
-                        chData = output * this.yScale;
-                        break;
-                    case 2: // EOG Sampling rate: 500.0 Hz, frequency: 10.0 Hz.
-                        // Filter is order 2, implemented as second-order sections (biquads).
-                        this.x2 = output - (-1.82269493 * this.z1) - (0.83718165 * this.z2);
-                        output = 0.00362168 * this.x2 + 0.00724336 * this.z1 + 0.00362168 * this.z2;
-                        this.z2 = this.z1;
-                        this.z1 = this.x2;
-                        chData = output * this.yScale;
-                        break;
-                    case 3: // EEG Sampling rate: 500.0 Hz, frequency: 45.0 Hz.
-                        // Filter is order 2, implemented as second-order sections (biquads).
-                        this.x3 = output - (-1.22465158 * this.z1) - (0.45044543 * this.z2);
-                        output = 0.05644846 * this.x3 + 0.11289692 * this.z1 + 0.05644846 * this.z2;
-                        this.z2 = this.z1;
-                        this.z1 = this.x3;
-                        chData = output * this.yScale;
-                        break;
-                    case 4: // EMG Sampling rate: 500.0 Hz, frequency: 70.0 Hz.
-                        // Filter is order 2, implemented as second-order sections (biquads).
-                        this.x4 = output - (-0.82523238 * this.z1) - (0.29463653 * this.z2);
-                        output = 0.52996723 * this.x4 + -1.05993445 * this.z1 + 0.52996723 * this.z2;
-                        this.z2 = this.z1;
-                        this.z1 = this.x4;
-                        chData = output * this.yScale;
-                        break;
-                    default:
-                        break;
-                }
-                break;
-            //bitsrate 1000Hz
-            case 1000:
-                switch (type) {
-                    case 1: // ECG Sampling rate: 1000.0 Hz, frequency: 30.0 Hz.
-                        this.x1 = output - (-1.73472577 * this.z1) - (0.76600660 * this.z2);
-                        output = 0.00782021 * this.x1 + 0.01564042 * this.z1 + 0.00782021 * this.z2;
-                        this.z2 = this.z1;
-                        this.z1 = this.x1;
-                        chData = output * this.yScale;
-                        break;
-                    case 2: // EOG Sampling rate: 1000.0 Hz, frequency: 10.0 Hz.
-                        this.x2 = output - (-1.91119707 * this.z1) - (0.91497583 * this.z2);
-                        output = 0.00094469 * this.x2 + 0.00188938 * this.z1 + 0.00094469 * this.z2;
-                        this.z2 = this.z1;
-                        this.z1 = this.x2;
-                        chData = output * this.yScale;
-                        break;
-                    case 3: // EEG Sampling rate: 1000.0 Hz, frequency: 45.0 Hz.
-                        this.x3 = output - (-1.60413018 * this.z1) - (0.67045791 * this.z2);
-                        output = 0.01658193 * this.x3 + 0.03316386 * this.z1 + 0.01658193 * this.z2;
-                        this.z2 = this.z1;
-                        this.z1 = this.x3;
-                        chData = output * this.yScale;
-                        break;
-                    case 4: // EMG Sampling rate: 1000.0 Hz, frequency: 70.0 Hz.
-                        this.x4 = output - (-1.39089528 * this.z1) - (0.53719462 * this.z2);
-                        output = 0.73202248 * this.x4 + -1.46404495 * this.z1 + 0.73202248 * this.z2;
-                        this.z2 = this.z1;
-                        this.z1 = this.x4;
-                        chData = output * this.yScale;
-                        break;
-                    default:
-                        break;
-                }
-                break;
-            case 250:
-                //bitsrate 250Hz
-                switch (type) {
-                    case 1: // ECG Sampling rate: 250.0 Hz, frequency: 30.0 Hz.
-                        // Filter is order 2, implemented as second-order sections (biquads).
-                        this.x1 = output - -0.98240579 * this.z1 - 0.34766539 * this.z2;
-                        output = 0.09131490 * this.x1 + 0.18262980 * this.z1 + 0.09131490 * this.z2;
-                        this.z2 = this.z1;
-                        this.z1 = this.x1;
-                        chData = output * this.yScale;
-                        break;
-
-                    case 2: // EOG Sampling rate: 250.0 Hz, frequency: 10.0 Hz.
-                        // Filter is order 2, implemented as second-order sections (biquads).
-                        this.x2 = output - -1.64745998 * this.z1 - 0.70089678 * this.z2;
-                        output = 0.01335920 * this.x2 + 0.02671840 * this.z1 + 0.01335920 * this.z2;
-                        this.z2 = this.z1;
-                        this.z1 = this.x2;
-                        chData = output * this.yScale;
-                        break;
-
-                    case 3: // EEG Sampling rate: 250.0 Hz, frequency: 45.0 Hz.
-                        // Filter is order 2, implemented as second-order sections (biquads).
-                        this.x3 = output - -0.51930341 * this.z1 - 0.21965398 * this.z2;
-                        output = 0.17508764 * this.x3 + 0.35017529 * this.z1 + 0.17508764 * this.z2;
-                        this.z2 = this.z1;
-                        this.z1 = this.x3;
-                        chData = output * this.yScale;
-                        break;
-
-                    case 4: // EMG Sampling rate: 250.0 Hz, frequency: 70.0 Hz.
-                        // Filter is order 2, implemented as second-order sections (biquads).
-                        this.x4 = output - 0.22115344 * this.z1 - 0.18023207 * this.z2;
-                        output = 0.23976966 * this.x4 + -0.47953932 * this.z1 + 0.23976966 * this.z2;
-                        this.z2 = this.z1;
-                        this.z1 = this.x4;
-                        chData = output * this.yScale;
-                        break;
-
-                    default:
-                        break;
-                }
-                break;
-            default:
-                break;
-        }
-        return chData;
+        return (this.section?.process(input) ?? input) * this.yScale;
     }
+}
+
+// Second-order Butterworth prototype transformed to a 4 Hz bandstop.
+function notchSections(rate: number, center: number): Biquad[] {
+    const warp = (hz: number) => Math.tan(Math.PI * hz / rate);
+    const low = warp(center - 2);
+    const high = warp(center + 2);
+    const mains = warp(center);
+    // Prewarp both edges unless that would miss 60 dB rejection at mains
+    // (e.g. 60 Hz at 125 SPS). Then pin the zero, retaining 4 Hz bandwidth.
+    const detuning = (mains * mains - low * high) / (mains * (high - low));
+    const k2 = detuning * detuning > 0.001 ? mains * mains : low * high;
+    const bandwidth = warp(4);
+    const width = (1 + k2) * bandwidth;
+    const gain = 1 / (1 + Math.SQRT2 * bandwidth + bandwidth * bandwidth);
+    const zero = 2 * (k2 - 1) / (1 + k2);
+
+    // Solve s² + (1-i) width/sqrt(2) s + k² = 0, then map each pole
+    // via z = (1+s)/(1-s) and pair it with its conjugate.
+    const b = width / (2 * Math.SQRT2);
+    const im = Math.sqrt((Math.hypot(k2, 2 * b * b) + k2) / 2);
+    const re = b * b / im;
+    return [-1, 1].map(sign => {
+        const real = -b + sign * re;
+        const imaginary = b - sign * im;
+        const norm = real * real + imaginary * imaginary;
+        const denom = 1 - 2 * real + norm;
+        const b0 = sign === -1 ? gain : 1;
+        return new Biquad(2 * (norm - 1) / denom, (1 + 2 * real + norm) / denom, b0, b0 * zero, rate);
+    });
 }
 
 export class Notch {
     private mode = 0;
-    // Properties to hold the state of the filter sections
-    private z1_1: number;
-    private z2_1: number;
-    private z1_2: number;
-    private z2_2: number;
-    private x_1: number;
-    private x_2: number;
-    private currentSamplingRate: number;
-
-
-    constructor() {
-        // Initialize state variables for both filter sections
-        this.z1_1 = 0;
-        this.z2_1 = 0;
-        this.z1_2 = 0;
-        this.z2_2 = 0;
-        this.x_1 = 0;
-        this.x_2 = 0;
-        this.currentSamplingRate = 0;
-
-    }
+    private rate = 0;
+    private sections: Biquad[] = [];
 
     setbits(currentSamplingRate: number): void {
-        if (currentSamplingRate !== this.currentSamplingRate) this.mode = 0;
-        this.currentSamplingRate = currentSamplingRate;
+        if (currentSamplingRate !== this.rate) {
+            this.rate = currentSamplingRate;
+            this.mode = 0;
+            this.sections = [];
+        }
     }
 
-    // Method to apply the filter
     process(input: number, type: number): number {
+        if (!Number.isFinite(input)) return 0;
         if (type !== this.mode) {
-            this.z1_1 = this.z2_1 = this.z1_2 = this.z2_2 = 0;
             this.mode = type;
+            this.sections = type && isFilterAvailable('notch', type, this.rate)
+                ? notchSections(this.rate, notchCenters[type]) : [];
         }
-        if (!type) return input;
-        let output = input;
-        switch (this.currentSamplingRate) {
-            case 500:   // 500Hz
-                switch (type) {
-                    case 1: // Notch Sampling rate: 500.0 Hz, frequency: [48.0, 52.0] Hz.
-                        this.x_1 = output - (-1.56858163 * this.z1_1) - (0.96424138 * this.z2_1);
-                        output = 0.96508099 * this.x_1 + -1.56202714 * this.z1_1 + 0.96508099 * this.z2_1;
-                        this.z2_1 = this.z1_1;
-                        this.z1_1 = this.x_1;
-                        // Second filter section
-                        this.x_2 = output - (-1.61100358 * this.z1_2) - (0.96592171 * this.z2_2);
-                        output = 1.0 * this.x_2 + -1.61854514 * this.z1_2 + 1.0 * this.z2_2;
-                        this.z2_2 = this.z1_2;
-                        this.z1_2 = this.x_2;
-                        break;
-                    case 2: // Notch Sampling rate: 500.0 Hz, frequency: [58.0, 62.0] Hz.
-                        this.x_1 = output - (-1.40810535 * this.z1_1) - (0.96443153 * this.z2_1);
-                        output = 0.96508099 * this.x_1 + (-1.40747202 * this.z1_1) + (0.96508099 * this.z2_1);
-                        this.z2_1 = this.z1_1;
-                        this.z1_1 = this.x_1;
-                        // Second filter section
-                        this.x_2 = output - (-1.45687509 * this.z1_2) - (0.96573127 * this.z2_2);
-                        output = 1.00000000 * this.x_2 + (-1.45839783 * this.z1_2) + (1.00000000 * this.z2_2);
-                        this.z2_2 = this.z1_2;
-                        this.z1_2 = this.x_2;
-                        break;
-                    default:
-                        break;
-                }
-                break;
-
-            case 1000: // 1000Hz
-                switch (type) {
-                    case 1: // Notch Sampling rate: 1000.0 Hz, frequency: [48.0, 52.0] Hz.
-                        this.x_1 = output - (-1.87946376 * this.z1_1) - (0.98190767 * this.z2_1);
-                        output = 0.98238544 * this.x_1 + (-1.86875569 * this.z1_1) + 0.98238544 * this.z2_1;
-                        this.z2_1 = this.z1_1;
-                        this.z1_1 = this.x_1;
-                        // Second filter section
-                        this.x_2 = output - (-1.89126003 * this.z1_2) - (0.98286346 * this.z2_2);
-                        output = 1.00000000 * this.x_2 + (-1.90226323 * this.z1_2) + 1.00000000 * this.z2_2;
-                        this.z2_2 = this.z1_2;
-                        this.z1_2 = this.x_2;
-                        break;
-                    case 2: // Notch Sampling rate: 1000.0 Hz, frequency: [58.0, 62.0] Hz.
-                        this.x_1 = output - (-1.83632723 * this.z1_1) - (0.98199344 * this.z2_1);
-                        output = 0.98238544 * this.x_1 + (-1.82694201 * this.z1_1) + 0.98238544 * this.z2_1;
-                        this.z2_1 = this.z1_1;
-                        this.z1_1 = this.x_1;
-                        // Second filter section
-                        this.x_2 = output - (-1.85002606 * this.z1_2) - (0.98277762 * this.z2_2);
-                        output = 1.00000000 * this.x_2 + (-1.85969981 * this.z1_2) + 1.00000000 * this.z2_2;
-                        this.z2_2 = this.z1_2;
-                        this.z1_2 = this.x_2;
-                        break;
-                    default:
-                        break;
-                }
-                break;
-
-            case 250: // 250Hz
-                switch (type) {
-                    case 1: // Notch Sampling rate: 250.0 Hz, frequency: [48.0, 52.0] Hz.
-                        this.x_1 = output - (-0.53127491 * this.z1_1) - (0.93061518 * this.z2_1);
-                        output = 0.93137886 * this.x_1 + (-0.57635175 * this.z1_1) + 0.93137886 * this.z2_1;
-                        this.z2_1 = this.z1_1;
-                        this.z1_1 = this.x_1;
-
-                        // Second filter section
-                        this.x_2 = output - (-0.66243374 * this.z1_2) - (0.93214913 * this.z2_2);
-                        output = 1.00000000 * this.x_2 + (-0.61881558 * this.z1_2) + 1.00000000 * this.z2_2;
-                        this.z2_2 = this.z1_2;
-                        this.z1_2 = this.x_2;
-                        break;
-
-                    case 2: // Notch Sampling rate: 250.0 Hz, frequency: [58.0, 62.0] Hz.
-                        this.x_1 = output - (-0.05269865 * this.z1_1) - (0.93123336 * this.z2_1);
-                        output = 0.93137886 * this.x_1 + (-0.11711144 * this.z1_1) + 0.93137886 * this.z2_1;
-                        this.z2_1 = this.z1_1;
-                        this.z1_1 = this.x_1;
-
-                        // Second filter section
-                        this.x_2 = output - (-0.18985625 * this.z1_2) - (0.93153034 * this.z2_2);
-                        output = 1.00000000 * this.x_2 + (-0.12573985 * this.z1_2) + 1.00000000 * this.z2_2;
-                        this.z2_2 = this.z1_2;
-                        this.z1_2 = this.x_2;
-                        break;
-
-                    default:
-                        break;
-                }
-                break;
-
-            default:
-                break;
-        }
-
-        return output;
+        for (const section of this.sections) input = section.process(input);
+        return input;
     }
 }
