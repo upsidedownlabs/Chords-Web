@@ -1,4 +1,5 @@
 'use client';
+import { SecondaryCounter } from "./secondaryCounter";
 import { captureLines, restoreLines, plotRate, type FrozenLines } from "./frozenPlot";
 import { Spectrum } from "./spectrum";
 import React, {
@@ -44,9 +45,11 @@ const FFT = forwardRef(
         const currentSamplingRate = plotRate(deviceRate);
         const [fftData, setFftData] = useState<number[][]>([[]]);
         const fftSize = Spectrum.sizeFor(currentSamplingRate);
+        const counter = useRef(new SecondaryCounter());
         const spectrum = useRef<Spectrum | null>(null);
         const fftDataRef = useRef(fftData);
         useEffect(() => {
+            counter.current = new SecondaryCounter();
             spectrum.current = new Spectrum(currentSamplingRate);
             fftDataRef.current = [[]];
             setFftData(fftDataRef.current);
@@ -224,10 +227,20 @@ const FFT = forwardRef(
                 updateData(data: number[]) {
                     // While paused, ignore incoming live data entirely; the display
                     // is instead driven by whichever buffered snapshot is selected.
-                    if (!pauseRef.current) return;
+                    if (!pauseRef.current) return counter.current.interrupt();
                     if (frozenRef.current) {
                         restoreFrozen();
                         frozenRef.current = null;
+                    }
+                    const missing = counter.current.advance(data[0]);
+                    if (missing) {
+                        spectrum.current?.reset();
+                        fftDataRef.current = [[]];
+                        setFftData(fftDataRef.current);
+                        for (let i = 0; i < missing; i++) {
+                            updatePlot(NaN, Zoom);
+                            processBufferedData(NaN);
+                        }
                     }
                     const value = data[selectedChannel];
                     updatePlot(value, Zoom);

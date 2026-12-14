@@ -1,4 +1,5 @@
 'use client';
+import { SecondaryCounter } from "./secondaryCounter";
 import { captureLines, restoreLines, plotRate, type FrozenLines } from "./frozenPlot";
 import React, {
     useEffect,
@@ -115,7 +116,7 @@ const RepForge = forwardRef(
         const linesRefs = useRef<WebglLine[][]>([]); // [channelIndex] -> [rawLine, envelopeLine]
         const envelopeFilters = useRef<EnvelopeFilter[]>([]);
         const selectedChannelsRef = useRef<number[]>(selectedChannels);
-        const previousCounterRef = useRef<number | null>(null);
+        const counter = useRef(new SecondaryCounter());
         // Latest Zoom value for use inside callbacks that shouldn't be
         // recreated (and shouldn't trigger a full rebuild) on every zoom tick —
         // the effect below keeps existing plots' gScaleY in sync separately.
@@ -162,7 +163,7 @@ const RepForge = forwardRef(
             // reset just because another channel was toggled.
             const prevChannels = previousRate.current === rate ? selectedChannelsRef.current : [];
             previousRate.current = rate;
-            previousCounterRef.current = null;
+            if (!prevChannels.length) counter.current = new SecondaryCounter();
             frozenRef.current = null;
             const prevEnvelopeFilters = envelopeFilters.current;
             const prevPowerBuffer = powerBuffer.current;
@@ -572,7 +573,7 @@ const RepForge = forwardRef(
                 entries.forEach((entry, i) => {
                     if (!powerBuffer.current[i]) powerBuffer.current[i] = [];
                     if (powerBuffer.current[i].length >= 500) powerBuffer.current[i].shift();
-                    powerBuffer.current[i].push(entry.value);
+                    if (Number.isFinite(entry.value)) powerBuffer.current[i].push(entry.value);
                 });
 
                 const totalBarsWidth = entries.reduce((sum, e) => sum + unitBarWidth * e.scale, 0) + (slotCount - 1) * barSpace;
@@ -598,7 +599,7 @@ const RepForge = forwardRef(
                 });
 
                 layout.forEach(({ entry, x0, barActW }, i) => {
-                    const v = entry.value;
+                    const v = Number.isFinite(entry.value) ? entry.value : 0;
                     const barY = padding;
                     const alpha = entry.scale;
 
@@ -697,7 +698,7 @@ const RepForge = forwardRef(
                     ctx.fillStyle = axisColor;
                     ctx.font = `bold ${fontLabel}px Arial`;
                     ctx.textAlign = "center";
-                    fillTextVCentered(ctx, entry.value.toFixed(2), labelX, labelY + labelBoxH / 2);
+                    fillTextVCentered(ctx, Number.isFinite(entry.value) ? entry.value.toFixed(2) : "--", labelX, labelY + labelBoxH / 2);
                     ctx.globalAlpha = 1;
                 });
             },
@@ -795,67 +796,68 @@ const RepForge = forwardRef(
                 updateData(data: number[]) {
                     // While paused, ignore incoming live data entirely; the display
                     // is instead driven by whichever buffered snapshot is selected.
-                    if (!pauseRef.current) return;
+                    if (!pauseRef.current) return counter.current.interrupt();
                     if (frozenRef.current) {
                         restoreFrozen();
                         frozenRef.current = null;
                     }
 
-                    const currentSelectedChannels = selectedChannelsRef.current;
-                    const envValues: number[] = [];
+                    const missing = counter.current.advance(data[0]);
+                    if (missing) {
+                        envelopeFilters.current = selectedChannelsRef.current.map(() => new EnvelopeFilter(envelopeSize));
+                        powerBuffer.current = selectedChannelsRef.current.map(() => []);
+                    }
+                    for (let i = 0; i <= missing; i++) {
+                        const row = i === missing ? data : new Array(data.length).fill(NaN);
+                        const currentSelectedChannels = selectedChannelsRef.current;
+                        const envValues: number[] = [];
 
-                    currentSelectedChannels.forEach((channelNumber, index) => {
-                        const lines = linesRefs.current[index];
-                        if (!lines) return;
-                        const [line1, line2] = lines;
-                        if (!line1 || !line2) return;
+                        currentSelectedChannels.forEach((channelNumber, index) => {
+                            const lines = linesRefs.current[index];
+                            if (!lines) return;
+                            const [line1, line2] = lines;
+                            if (!line1 || !line2) return;
 
-                        const rawValue = data[channelNumber];
+                            const rawValue = row[channelNumber];
 
-                        if (sweepPositions.current[index] === undefined) {
-                            sweepPositions.current[index] = 0;
-                        }
-                        const currentPos = sweepPositions.current[index] % line1.numPoints;
-
-                        const envValue = envelopeFilters.current[index].getEnvelope(Math.abs(rawValue));
-                        envValues[index] = envValue;
-
-                        try {
-                            line1.setY(currentPos, rawValue);
-                            line2.setY(currentPos, envValue);
-                        } catch (error) {
-                            console.warn(`Error plotting data for line ${index} at position ${currentPos}:`, error);
-                        }
-
-                        const clearPosition = (currentPos + Math.ceil(line1.numPoints / 100)) % line1.numPoints;
-                        try {
-                            if (clearPosition !== currentPos) {
-                                line1.setY(clearPosition, NaN);
-                                line2.setY(clearPosition, NaN);
+                            if (sweepPositions.current[index] === undefined) {
+                                sweepPositions.current[index] = 0;
                             }
-                        } catch (error) {
-                            console.warn(`Error clearing data at position ${clearPosition} for line ${index}:`, error);
-                        }
+                            const currentPos = sweepPositions.current[index] % line1.numPoints;
 
-                        sweepPositions.current[index] = (currentPos + 1) % line1.numPoints;
-                    });
+                            const envValue = Number.isFinite(rawValue)
+                                ? envelopeFilters.current[index].getEnvelope(Math.abs(rawValue)) : NaN;
+                            envValues[index] = envValue;
 
-                    prevBandPowerData.current = envValues;
-                    setBandPowerData(envValues);
-                    processBufferedData(data, envValues);
+                            try {
+                                line1.setY(currentPos, rawValue);
+                                line2.setY(currentPos, envValue);
+                            } catch (error) {
+                                console.warn(`Error plotting data for line ${index} at position ${currentPos}:`, error);
+                            }
 
-                    if (previousCounterRef.current !== null) {
-                        const expectedCounter = (previousCounterRef.current + 1) % 256;
-                        if (data[0] !== expectedCounter) {
-                            console.warn(
-                                `Data loss detected in RepForge! Previous counter: ${previousCounterRef.current}, Current counter: ${data[0]}`
-                            );
+                            const clearPosition = (currentPos + Math.ceil(line1.numPoints / 100)) % line1.numPoints;
+                            try {
+                                if (clearPosition !== currentPos) {
+                                    line1.setY(clearPosition, NaN);
+                                    line2.setY(clearPosition, NaN);
+                                }
+                            } catch (error) {
+                                console.warn(`Error clearing data at position ${clearPosition} for line ${index}:`, error);
+                            }
+
+                            sweepPositions.current[index] = (currentPos + 1) % line1.numPoints;
+                        });
+
+                        processBufferedData(row, envValues);
+                        if (i === missing) {
+                            prevBandPowerData.current = envValues;
+                            setBandPowerData(envValues);
                         }
                     }
-                    previousCounterRef.current = data[0];
                 },
             }),
-            [processBufferedData, pauseRef, restoreFrozen]
+            [processBufferedData, pauseRef, restoreFrozen, envelopeSize]
         );
 
         // The right panel's width scales with how many channels are selected,

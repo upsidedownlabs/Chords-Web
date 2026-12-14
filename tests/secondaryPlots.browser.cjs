@@ -43,6 +43,7 @@ const bundle = buildSync({ bundle: true, write: false, stdin: {
     };
     window.sample = row => ref.current.updateData(row);
     window.beats = rate => {
+        pauseRef.current = true;
         for (let i=0; i<rate*12; i++) ref.current.updateData([i%256, (i%rate===0) ? 1 : 0]);
     };
     window.pause = () => pauseRef.current = false;
@@ -89,6 +90,45 @@ const bundle = buildSync({ bundle: true, write: false, stdin: {
                 assert.deepEqual(result.resumed.slice(0,5), [2,251,260,261,176]);
                 if(name==='RepForge') assert.equal(result.rewind[5], 1/16);
             } catch (err) { console.error(err.message); process.exitCode = 1; }
+            if (name === 'FFT') {
+                const restart = await page.evaluate(async () => {
+                    render('FFT',0,250); await frames();
+                    feed(0,512); await frames();
+                    const before = magnitude;
+                    for (let i=562; i<1073; i++) sample([i%256,i/10]);
+                    await frames();
+                    const partial = magnitude;
+                    sample([1073%256,107.3]); await frames();
+                    return [before,partial,magnitude];
+                });
+                console.log('FFT before loss, after 511 contiguous samples and after 512',restart);
+                assert.ok(restart[0]>1);
+                assert.equal(restart[1],1);
+                assert.ok(Math.abs(restart[2]-restart[0]/10)<0.002);
+            }
+            const gap = await page.evaluate(async name => {
+                render(name,0,500); await frames();
+                feed(0,480); feed(530,20); await frames();
+                const read = () => [479,480,499,0,29,30,49].map(i=>lines[0].getY(i));
+                const live = read();
+                const envelope = lines[1] && [479,480,29,30].map(i=>lines[1].getY(i));
+                pause(); render(name,1,500); await frames();
+                sample([550%256,551]); await frames();
+                const previous = read();
+                render(name,0,500); await frames();
+                const frozen = read();
+                feed(551,449); await frames();
+                pause(); render(name,1,500); await frames();
+                return {live,previous,frozen,second:read(),envelope,
+                    resumed:[50,51].map(i=>lines[0].getY(i))};
+            }, name);
+            console.log(name,'gap',gap);
+            assert.deepEqual(gap.live,[480,NaN,NaN,NaN,NaN,531,550]);
+            assert.deepEqual(gap.previous,[480,NaN,NaN,1,30,31,50]);
+            assert.deepEqual(gap.frozen,gap.live);
+            assert.deepEqual(gap.second,[980,981,1000,NaN,NaN,531,550]);
+            assert.deepEqual(gap.resumed,[NaN,552]);
+            if (name === 'RepForge') assert.deepEqual(gap.envelope,[448.5,NaN,NaN,531/64]);
             if (name === 'FFT') {
                 const magnitudes = await page.evaluate(async () => {
                     const values = [];

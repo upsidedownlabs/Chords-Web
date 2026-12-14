@@ -24,6 +24,13 @@ export class Spectrum {
         this.frames = Math.max(1, Math.round(Math.min(rate, 10) * 2));
     }
 
+    reset() {
+        // The next window overwrites every sample before computing a frame.
+        this.cursor = this.filled = this.phase = 0;
+        this.history.length = 0;
+        this.sums.fill(0);
+    }
+
     push(value: number): number[] | null {
         this.samples[this.cursor] = value;
         this.cursor = (this.cursor + 1) % this.size;
