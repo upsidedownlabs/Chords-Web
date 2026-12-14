@@ -21,14 +21,16 @@ export function createRateDetector(start: number, locked?: number, preview?: (ra
         sumYY += elapsed * elapsed;
         const sparse = count === 1;
         const complete = elapsed >= (sparse ? 1000 : 2000);
-        if (!complete && (!preview || count < 6 || elapsed < 600)) return null;
+        if (!complete && (!preview || count < 6 || elapsed < 120)) return null;
         const xx = count * sumXX - sumX * sumX;
         const xy = count * sumXY - sumX * sumY;
         const rate = sparse ? samples * 1000 / elapsed : 1000 * xx / xy;
         if (!complete) {
-            // Only preview a well-fitted line (R² >= .995), once per session.
+            // Coalescing several arrivals into one connection interval adds
+            // staircase noise. Relax the fit only for the display preview.
+            const minFit = elapsed < 180 ? 0.995 : 0.96;
             const yy = count * sumYY - sumY * sumY;
-            if (xy > 0 && xy * xy >= 0.995 * xx * yy) {
+            if (xy > 0 && xy * xy >= minFit * xx * yy) {
                 preview?.(Math.max(1, Math.round(rate)));
                 preview = undefined;
             }

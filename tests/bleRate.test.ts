@@ -76,11 +76,30 @@ test('one fast provisional estimate uses notification timing, not JS row timing'
         for (let i = 10; i <= rate; i += 10) {
             const time = i * 1000 / rate;
             assert.equal(measure(10, time), null);
-            if (time < 500) assert.deepEqual(preview, []);
+            if (time < 120) assert.deepEqual(preview, []);
         }
         assert.deepEqual(preview, [rate]);
     }
     const burst = createRateDetector(0, undefined, () => assert.fail('no preview from queued rows'));
     for (let i = 0; i < 500; i++) assert.equal(burst(10, 0), null);
     assert.equal(burst(10, 750), null);
+});
+
+test('six regular arrival intervals can guide the first sweep before confirmation', () => {
+    const preview: number[] = [];
+    const measure = createRateDetector(0, undefined, r => preview.push(r));
+    for (let i = 1; i <= 6; i++) assert.equal(measure(20, i * 20), null);
+    assert.deepEqual(preview, [1000]);
+});
+test('coalesced 10/20-row notifications resize before the first 500-slot wrap', () => {
+    for (const batch of [10, 20]) for (const rate of [500, 1000, 2000]) {
+        const preview: number[] = [];
+        const measure = createRateDetector(0, undefined, r => preview.push(r));
+        for (let i = 1; i * batch < 500; i++) {
+            const now = Math.ceil(i * batch * 1000 / rate / 30) * 30;
+            measure(batch, now);
+        }
+        assert.equal(preview.length, 1, `${batch} @ ${rate}`);
+        assert.ok(Math.abs(preview[0] - rate) < rate * 0.1, `${batch} @ ${rate}: ${preview}`);
+    }
 });
