@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createRateDetector } from '../src/components/bleRate';
+import { createRateDetector, createSignalMonitor } from '../src/components/bleRate';
 
 for (const rate of [125, 250, 256, 333, 500, 512, 800, 1000, 1200, 2000, 4417]) {
     test(`${rate} sps: normalize delayed ticks and tolerate notification jitter`, () => {
@@ -101,5 +101,55 @@ test('coalesced 10/20-row notifications resize before the first 500-slot wrap', 
         }
         assert.equal(preview.length, 1, `${batch} @ ${rate}`);
         assert.ok(Math.abs(preview[0] - rate) < rate * 0.1, `${batch} @ ${rate}: ${preview}`);
+    }
+});
+test('watchdog follows sustained cadence changes under jitter without repeated retunes', () => {
+    for (const batch of [10, 20]) for (let n = 1; n <= 10; n++) {
+        let seed = n;
+        const jitter = () => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296);
+        const measure = createRateDetector(0, 500);
+        let t = 0, now = 0;
+        for (const rate of [125, 250, 500, 1000]) {
+            const seen = new Set<number>();
+            for (let i = batch; i <= rate * 24; i += batch) {
+                t += batch * 1000 / rate;
+                now = Math.max(now, Math.ceil(t / 15) * 15 + jitter() * 24 + (jitter() < 0.01 ? 90 : 0));
+                const value = measure(batch, now);
+                if (i > rate * 14 && value !== null) seen.add(value);
+            }
+            assert.equal(seen.size, 1, `${batch} @ ${rate} seed ${n}: ${[...seen]}`);
+            assert.ok(Math.abs([...seen][0] - rate) <= rate * 0.01, `${batch} @ ${rate}: ${[...seen]}`);
+        }
+    }
+});
+test('counter gaps can guide sweep positions but cannot retune DSP or poison reconnect', () => {
+    for (const batch of [10, 20]) {
+        const previews: number[] = [], confirmed: number[] = [];
+        const monitor = createSignalMonitor(undefined, rate => previews.push(rate));
+        let counter = 245, time = 0;
+        function emit(skip: number, rate: number) {
+            counter += skip;
+            time += (batch + skip) * 1000 / rate;
+            for (let i = 0; i < batch; i++) monitor.sample(counter++ % 256);
+            const value = monitor.finish(time);
+            if (value !== null) confirmed.push(value);
+        }
+        for (let i = 0; i < 250; i++) emit(batch, 500);
+        assert.deepEqual(previews, [500]);
+        assert.deepEqual(confirmed, []);
+        for (let i = 0; i < 250; i++) emit(0, 500);
+        assert.deepEqual(confirmed, [500]);
+        for (let i = 0; i < 250; i++) emit(batch, 500);
+        assert.deepEqual(confirmed, [500]);
+        for (let i = 0; i < 250; i++) emit(0, 250);
+        assert.deepEqual(confirmed, [500, 250]);
+    }
+});
+test('repeated stalls followed by queued bursts do not confirm an arrival rate', () => {
+    const monitor = createSignalMonitor();
+    let i = 0;
+    for (let time = 0; time <= 10000; time += 1000) {
+        for (let j = 0; j < 10; j++) monitor.sample(i++ % 256);
+        assert.equal(monitor.finish(time), null);
     }
 });

@@ -95,3 +95,42 @@ export function rememberBleRate(id: string | undefined, rate: number): void {
         localStorage.setItem(`chords:ble-rate:${id}`, String(rate));
     } catch { /* The live measurement still applies. */ }
 }
+// One clock per stream. Check every row, but time only completed reads.
+// A bounded forward jump can advance the provisional sweep. It cannot
+// distinguish lost notifications from a reset, so only uninterrupted windows
+// may update the filters and the device cache.
+export function createSignalMonitor(locked?: number, preview?: (rate: number) => void) {
+    let previous: number | undefined, lastTime: number | undefined;
+    let rows = 0, positions = 0, ambiguous = false;
+    let measure: ReturnType<typeof createRateDetector> | undefined;
+    let display: typeof measure;
+    function sample(counter: number) {
+        const step = previous === undefined ? 1 : (counter - previous + 256) % 256;
+        if (!step || step >= 128) ambiguous = true;
+        previous = counter;
+        positions += step;
+        rows++;
+    }
+    function finish(now: number): number | null {
+        if (!rows) return null;
+        const reset = lastTime === undefined || now - lastTime >= 1000 || now < lastTime || ambiguous;
+        lastTime = now;
+        if (preview) {
+            if (reset) display = createRateDetector(now, undefined, rate => {
+                preview?.(rate);
+                preview = undefined;
+            });
+            else display?.(positions, now);
+        }
+        let result = null;
+        if (reset || positions !== rows) measure = createRateDetector(now, locked);
+        else result = measure?.(rows, now) ?? null;
+        positions = rows = 0;
+        ambiguous = false;
+        if (result === null || result === locked) return null;
+        preview = undefined;
+        locked = result;
+        return result;
+    }
+    return { sample, finish };
+}
