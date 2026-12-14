@@ -31,12 +31,17 @@ function mount() {
         async connect() { this.connects++; this.connected = true; return this; },
         disconnect() { this.connected = false; },
         async getPrimaryService() { return this; },
-        async getCharacteristic() { return new Characteristic(); },
+        async getCharacteristic(uuid) {
+            if (device.lite && uuid === ui.IMU_CHAR_UUID) throw new DOMException('no IMU', 'NotFoundError');
+            return new Characteristic();
+        },
     };
     const device = { name: 'NPG', gatt: server };
     const bluetooth = { picks: 0, async requestDevice() { this.picks++; return device; } };
     const mod = {};
-    const code = compile(body + `return { connectBLE, disconnect, bleRef }; }; export default Connection;`);
+    const code = compile(body + `return { connectBLE, disconnect, bleRef, IMU_CHAR_UUID,
+        appliedEXGFiltersRef, appliedHPFiltersRef, appliedFiltersRef, removeHPFFromAllChannels,
+        readData, readerRef, isDeviceConnectedRef, maxCanvasElementCountRef }; }; export default Connection;`);
     new Function('exports', 'require', 'navigator', 'Worker', 'setInterval', code)(mod,
         id => id === './bleNotifications' ? ble : mocks, { bluetooth },
         class { postMessage() {} addEventListener() {} }, noop);
@@ -77,4 +82,40 @@ test('unmount during GATT connect closes the late server and rejects stale recon
     assert.equal(server.connected, false);
     await ui.connectBLE();
     assert.equal(bluetooth.picks, 1);
+});
+
+test('six-channel Band to three-channel Lite drops muscle, notch and unused HPF keys', async () => {
+    const { ui, device } = mount();
+    device.name = 'NPG 6CH';
+    await ui.connectBLE();
+    assert.deepEqual(ui.appliedEXGFiltersRef.current, { 0: 4, 1: 4, 2: 4, 3: 4, 4: 4, 5: 4 });
+    assert.deepEqual(ui.appliedHPFiltersRef.current, { 0: 1, 1: 1, 2: 1, 3: 1, 4: 1, 5: 1 });
+    ui.appliedFiltersRef.current = { 0: 50, 5: 60 };
+    await ui.disconnect();
+    device.name = 'NPG 3CH';
+    device.lite = true;
+    await ui.connectBLE();
+    assert.deepEqual(ui.appliedEXGFiltersRef.current, {});
+    assert.deepEqual(ui.appliedFiltersRef.current, {});
+    assert.deepEqual(ui.appliedHPFiltersRef.current, { 0: 1, 1: 1, 2: 1 });
+    ui.removeHPFFromAllChannels([0, 1, 2]);
+    assert.deepEqual(ui.appliedHPFiltersRef.current, {});
+    await ui.disconnect();
+});
+
+test('serial initializes only its own filter defaults before reading the first packet', async () => {
+    const { ui } = mount();
+    ui.appliedEXGFiltersRef.current = { 0: 4, 5: 4 };
+    ui.appliedFiltersRef.current = { 1: 50 };
+    ui.appliedHPFiltersRef.current = { 5: 1 };
+    ui.maxCanvasElementCountRef.current = 2;
+    ui.isDeviceConnectedRef.current = true;
+    let firstRead;
+    ui.readerRef.current = { read: async () => {
+        firstRead = structuredClone([ui.appliedEXGFiltersRef.current, ui.appliedFiltersRef.current,
+            ui.appliedHPFiltersRef.current]);
+        return { done: true };
+    } };
+    await ui.readData();
+    assert.deepEqual(firstRead, [{}, {}, { 0: 1, 1: 1 }]);
 });

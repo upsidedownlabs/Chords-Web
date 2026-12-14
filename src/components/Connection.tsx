@@ -1279,6 +1279,7 @@ const Connection: React.FC<ConnectionProps> = ({
             const channelCount = deviceConfigRef.current.maxChannels;
             console.log("Initializing filters for", channelCount, "channels");
 
+            resetSessionFilters(channelCount, imu !== null);
             // Start at 500 sps; the real rate is measured once samples arrive.
             setupBleFilters(channelCount, 500);
 
@@ -1494,11 +1495,16 @@ const Connection: React.FC<ConnectionProps> = ({
         forceEXGUpdate(); // Trigger re-render
 
     };
-    // Band: start with the muscle filter on every channel when it connects.
-    useEffect(() => {
-        if (!isBand) return;
-        for (let i = 0; i < maxCanvasElementCountRef.current; i++) appliedEXGFiltersRef.current[i] = 4;
-    }, [isBand]);
+    // Set defaults before the first sample, not when rate detection rebuilds the filters.
+    function resetSessionFilters(channelCount: number, band: boolean) {
+        appliedFiltersRef.current = {};
+        appliedEXGFiltersRef.current = {};
+        appliedHPFiltersRef.current = {};
+        for (let channel = 0; channel < channelCount; channel++) {
+            appliedHPFiltersRef.current[channel] = 1;
+            if (band) appliedEXGFiltersRef.current[channel] = 4;
+        }
+    }
 
     const removeHPFilter = (channelIndex: number) => {
         delete appliedHPFiltersRef.current[channelIndex]; // Remove the filter for the channel
@@ -1523,11 +1529,7 @@ const Connection: React.FC<ConnectionProps> = ({
         });
         forceHPFUpdate(); // Trigger re-render
     };
-    // High-pass filter is on for every channel by default when a device connects.
-    useEffect(() => {
-        if (!isDeviceConnected) return;
-        for (let i = 0; i < maxCanvasElementCountRef.current; i++) appliedHPFiltersRef.current[i] = 1;
-    }, [isDeviceConnected]);
+
     const removeNotchFilter = (channelIndex: number) => {
         delete appliedFiltersRef.current[channelIndex]; // Remove the filter for the channel
         forceUpdate(); // Trigger re-render
@@ -1563,6 +1565,7 @@ const Connection: React.FC<ConnectionProps> = ({
     const readData = async (): Promise<void> => {
         const HEADER_LENGTH = 3; // Length of the packet header
         const NUM_CHANNELS = maxCanvasElementCountRef.current; // Number of channels in the data packet
+        resetSessionFilters(NUM_CHANNELS, false);
         const PACKET_LENGTH = NUM_CHANNELS * 2 + HEADER_LENGTH + 1; // Total length of each packet
         const SYNC_BYTE1 = 0xc7; // First synchronization byte to identify the start of a packet
         const SYNC_BYTE2 = 0x7c; // Second synchronization byte
