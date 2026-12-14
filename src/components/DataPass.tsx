@@ -127,6 +127,7 @@ const DataPass = () => {
         setSelectedChannels={setSelectedChannels}
         timeBase={timeBase}
         setRatePending={setRatePending}
+        ratePending={ratePending}
         setCurrentSamplingRate={setCurrentSamplingRate}
         currentSamplingRate={currentSamplingRate}
         channelCount={channelCount}

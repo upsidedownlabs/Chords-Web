@@ -3,7 +3,7 @@ import { decodeImu, type ImuRow } from "./plotTiming";
 import React, { useState, useRef, useCallback, useEffect } from "react";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
-import { EXGFilter, Notch, HighPassFilter } from './filters';
+import { EXGFilter, Notch, HighPassFilter, isFilterAvailable } from './filters';
 import { BleNotifications } from './bleNotifications';
 import { cachedBleRate, createRateDetector, rememberBleRate } from './bleRate';
 import { MAX_REPFORGE_CHANNELS } from './RepForge';
@@ -87,6 +87,7 @@ interface ConnectionProps {
     SetCurrentSnapshot: React.Dispatch<React.SetStateAction<number>>;
     currentSamplingRate: number;
     setRatePending: (pending: boolean) => void;
+    ratePending: boolean;
     setCurrentSamplingRate: React.Dispatch<React.SetStateAction<number>>;
     currentSnapshot: number;
     Zoom: number;
@@ -135,6 +136,7 @@ const Connection: React.FC<ConnectionProps> = ({
     setTimeBase,
     currentSamplingRate,
     setRatePending,
+    ratePending,
     setCurrentSamplingRate,
     accelstream,
     Accel,
@@ -1851,8 +1853,20 @@ const Connection: React.FC<ConnectionProps> = ({
         </>
     );
 
+    const bypassed = isDeviceConnected && (
+        Object.values(appliedEXGFiltersRef.current).some(mode => !isFilterAvailable('exg', mode, currentSamplingRate)) ||
+        Object.values(appliedFiltersRef.current).some(mode => !isFilterAvailable('notch', mode, currentSamplingRate)) ||
+        Object.values(appliedHPFiltersRef.current).some(mode => !isFilterAvailable('highpass', mode, currentSamplingRate))
+    );
+
     return (
         <div className="flex-none items-center justify-center pb-4 bg-g min-w-0">
+            {isDeviceConnected && (
+                <div role="status" className="text-center text-xs text-muted-foreground pb-1">
+                    {ratePending ? 'Estimating sample rate…' : `${currentSamplingRate} SPS`}
+                    {bypassed && ' · Sample rate too low for a selected filter. That filter is bypassed.'}
+                </div>
+            )}
             {/* Left-aligned section */}
             <div className="absolute left-4 flex items-center mx-0 px-0 space-x-1">
                 {isRecordingRef.current && (

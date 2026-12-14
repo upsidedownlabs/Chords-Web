@@ -75,9 +75,11 @@ const Canvas = forwardRef(
         const accelLinesRef = useRef<WebglLine[]>([]);
         const accelClock = useRef(new AccelClock());
         const sweep = useRef<Sweep | null>(null);
-        const points = Math.max(2, Math.round((ratePending ? 125 : currentSamplingRate) * timeBase));
+        // The connection supplies the cold-start scale, cached hint or measured
+        // rate. Pending means keep every row, not reset the scale to 125.
+        const points = Math.max(2, Math.round(currentSamplingRate * timeBase));
         const channelKey = selectedChannels.join(",");
-        const widestBleWindow = Math.max(2, Math.round(1000 * timeBase));
+        const widestBleWindow = Math.max(points, Math.round(1000 * timeBase));
 
         useLayoutEffect(() => {
             sweep.current = null;
@@ -119,7 +121,7 @@ const Canvas = forwardRef(
                     const live = sweep.current;
                     if (!live) return;
                     live.push(data, selectedChannels,
-                        () => accelEnabled ? accelClock.current.tick(currentSamplingRate) : null,
+                        () => accelEnabled ? accelClock.current.tick(currentSamplingRate, ratePending) : null,
                         (position, row) => {
                             if (live.expanding && position >= points) fitLines(live.points);
                             writePoint(position, row);

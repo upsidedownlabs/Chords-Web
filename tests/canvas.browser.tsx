@@ -36,6 +36,9 @@ try {
     const original = document.querySelector("canvas");
     const line = () => plot.linesData[0] as WebglLine;
     check(line().webglNumPoints === 500, "initial scale");
+    render(512, true);
+    check(line().webglNumPoints === 2048, "cached rate during revalidation");
+    render(125, true);
     for (let i = 0; i < 2050; i++) ref.current!.updateData([i % 256, i === 500 ? -1 : 0.5]);
     check(line().webglNumPoints === 2050 && line().getY(500) === -1, "provisional peak");
     check(Math.abs(line().getX(1025) * line().scaleX + line().offsetX) < 1e-6, "squeezed X scale");
