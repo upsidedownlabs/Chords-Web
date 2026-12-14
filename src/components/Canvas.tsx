@@ -20,10 +20,29 @@ interface CanvasProps {
     selectedChannels: number[];
     timeBase?: number;
     currentSamplingRate: number;
+    ratePending?: boolean;
     Zoom: number;
     currentSnapshot: number;
     snapShotRef: React.MutableRefObject<boolean[]>;
     accelEnabled?: boolean; // show the accelerometer panel (NPG Lite Band)
+}
+
+// Keep the line and its GL buffer attached. Only the draw count and the X
+// transform change on most provisional ticks; grow CPU storage geometrically.
+function fitLine(line: WebglLine, points: number) {
+    if (line.numPoints < points) {
+        const storage = new Float32Array(2 * Math.max(points, line.numPoints * 2));
+        storage.set(line.xy);
+        line.xy = storage;
+        line.numPoints = storage.length / 2;
+        for (let i = line.webglNumPoints; i < line.numPoints; i++) {
+            line.setX(i, i);
+            line.setY(i, NaN);
+        }
+    }
+    line.webglNumPoints = points;
+    line.scaleX = 2 / points;
+    line.offsetX = -1;
 }
 
 const Canvas = forwardRef(
@@ -33,6 +52,7 @@ const Canvas = forwardRef(
             isDisplay,
             timeBase = 4,
             currentSamplingRate,
+            ratePending = false,
             Zoom,
             selectedChannels,
             currentSnapshot,
@@ -55,11 +75,18 @@ const Canvas = forwardRef(
         const accelLinesRef = useRef<WebglLine[]>([]);
         const accelClock = useRef(new AccelClock());
         const sweep = useRef<Sweep | null>(null);
-        const points = Math.max(2, Math.round(currentSamplingRate * timeBase));
+        const points = Math.max(2, Math.round((ratePending ? 125 : currentSamplingRate) * timeBase));
+        const channelKey = selectedChannels.join(",");
+        const widestBleWindow = Math.max(2, Math.round(1000 * timeBase));
 
         useLayoutEffect(() => {
-            sweep.current = new Sweep(points, snapShotRef.current);
-        }, [points, selectedChannels, timeBase, currentSamplingRate, accelEnabled, snapShotRef]);
+            sweep.current = null;
+        }, [channelKey, snapShotRef]);
+
+        useLayoutEffect(() => {
+            if (sweep.current) sweep.current.reframe(points, ratePending);
+            else sweep.current = new Sweep(points, snapShotRef.current, ratePending);
+        }, [points, ratePending, channelKey, snapShotRef]);
 
         useLayoutEffect(() => {
             accelClock.current = new AccelClock();
@@ -70,9 +97,18 @@ const Canvas = forwardRef(
             accelLinesRef.current.forEach((line, i) => line.setY(position, row?.[selectedChannels.length + i] ?? NaN));
         };
 
+        const fitLines = (size: number) => {
+            linesRef.current.forEach(line => fitLine(line, size));
+            accelLinesRef.current.forEach(line => fitLine(line, size));
+        };
+
         const repaint = () => {
-            const snapshot = pauseRef.current ? 0 : currentSnapshot;
-            for (let p = 0; p < points; p++) writePoint(p, sweep.current?.at(snapshot, p));
+            const live = sweep.current;
+            if (!live) return;
+            fitLines(live.points);
+            const snapshot = !pauseRef.current && snapShotRef.current[currentSnapshot - 1]
+                ? currentSnapshot : 0;
+            for (let p = 0; p < live.points; p++) writePoint(p, live.at(snapshot, p));
         };
 
         useImperativeHandle(
@@ -80,12 +116,21 @@ const Canvas = forwardRef(
             () => ({
                 updateData(data: number[]) {
                     if (!pauseRef.current || currentSamplingRate <= 0) return;
-                    sweep.current?.push(data, selectedChannels,
+                    const live = sweep.current;
+                    if (!live) return;
+                    live.push(data, selectedChannels,
                         () => accelEnabled ? accelClock.current.tick(currentSamplingRate) : null,
                         (position, row) => {
+                            if (live.expanding && position >= points) fitLines(live.points);
                             writePoint(position, row);
-                            writePoint((position + 1) % points);
+                            if (position + 1 < live.points) writePoint(position + 1);
                         });
+                    // If detection stalls indefinitely, bound storage after a live
+                    // window plus five snapshots at the highest supported BLE rate.
+                    if (live.expanding && live.points >= 6 * widestBleWindow) {
+                        live.reframe(widestBleWindow, false);
+                        repaint();
+                    }
                 },
                 updateAccel(rows: ImuRow[]) {
                     if (!accelEnabled || !pauseRef.current || !rows.length) return;
@@ -144,7 +189,7 @@ const Canvas = forwardRef(
             const palette = accelThemeColors[theme === "dark" ? "dark" : "light"];
             const lines = palette.map((hex) => {
                 const line = new WebglLine(hexToColor(hex, theme), points);
-                line.lineSpaceX(-1, 2 / points);
+                line.lineSpaceX(0, 1);
                 wglp.addLine(line);
                 return line;
             });
@@ -221,7 +266,7 @@ const Canvas = forwardRef(
                 const line = new WebglLine(getLineColor(channelNumber, theme), points);
                 wglp.gOffsetY = 0;
                 line.offsetY = 0;
-                line.lineSpaceX(-1, 2 / points);
+                line.lineSpaceX(0, 1);
 
                 wglp.addLine(line);
                 newLines.push(line);
@@ -266,10 +311,13 @@ const Canvas = forwardRef(
             rebuild();
             window.addEventListener("resize", rebuild);
             return () => window.removeEventListener("resize", rebuild);
-        }, [theme, timeBase, selectedChannels, currentSamplingRate, accelEnabled]);
+        }, [theme, timeBase, channelKey, accelEnabled]);
 
         useLayoutEffect(() => {
             redraw(false);
+        }, [points, ratePending, currentSnapshot, isDisplay, Zoom, pauseRef, snapShotRef]);
+
+        useLayoutEffect(() => {
             if (!pauseRef.current) {
                 sweep.current?.interrupt();
                 accelClock.current = new AccelClock();
@@ -282,7 +330,7 @@ const Canvas = forwardRef(
             };
             let frame = requestAnimationFrame(animate);
             return () => cancelAnimationFrame(frame);
-        }, [currentSnapshot, isDisplay, Zoom, pauseRef]);
+        }, [isDisplay, pauseRef]);
 
         const accelPalette = accelThemeColors[theme === "dark" ? "dark" : "light"];
         return (

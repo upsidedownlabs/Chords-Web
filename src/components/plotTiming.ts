@@ -123,11 +123,38 @@ export class Sweep {
 
     private size: number;
     private ready: boolean[];
+    private pending: boolean;
 
-    constructor(size: number, ready: boolean[]) {
+    get expanding() {
+        return this.pending;
+    }
+
+    get points() {
+        return this.size;
+    }
+
+    constructor(size: number, ready: boolean[], pending = false) {
+        this.pending = pending;
         this.size = size;
         this.ready = ready;
         ready.fill(false);
+    }
+
+    // Repartition the retained ticks, not the packets: don't advance the
+    // accelerometer or infer gaps again when the rate becomes known.
+    reframe(size: number, pending: boolean) {
+        if (size === this.size && pending === this.pending) return;
+        const rows = this.history.reverse().flat().concat(this.active);
+        this.pending = pending;
+        this.size = pending ? Math.max(size, rows.length) : size;
+        this.history = [];
+        this.ready.fill(false);
+        const end = pending ? 0 : rows.length - rows.length % size;
+        for (let i = end; i >= size && this.history.length < 5; i -= size) {
+            this.ready[this.history.length] = true;
+            this.history.push(rows.slice(i - size, i));
+        }
+        this.active = rows.slice(end);
     }
 
     interrupt() {
@@ -146,9 +173,10 @@ export class Sweep {
             const accel = this.interrupted ? null : nextAccel();
             this.interrupted = false;
             if (accel) row.push(...accel);
+            if (this.pending) this.size = Math.max(this.size, this.active.length + 1);
             draw(this.active.length, row);
             this.active.push(row);
-            if (this.active.length === this.size) {
+            if (!this.pending && this.active.length === this.size) {
                 this.history.unshift(this.active);
                 if (this.history.length > 5) this.history.pop();
                 this.ready[this.history.length - 1] = true;
@@ -159,7 +187,7 @@ export class Sweep {
 
     at(snapshot: number, position: number) {
         if (snapshot) return this.history[snapshot - 1]?.[position];
-        if (position === this.active.length) return undefined;
+        if (position > 0 && position === this.active.length) return undefined;
         return this.active[position] ?? this.history[0]?.[position];
     }
 }

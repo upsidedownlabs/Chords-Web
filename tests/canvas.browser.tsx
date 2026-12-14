@@ -1,0 +1,73 @@
+// Browser probe (run from repo root; open index.html in Chromium with WebGL):
+// npx esbuild tests/canvas.browser.tsx --bundle --minify --outfile=app.js
+// index.html: <body><script src="app.js"></script>  (title reports PASS or the failure)
+import React from "react";
+import { createRoot } from "react-dom/client";
+import { flushSync } from "react-dom";
+import { ThemeProvider } from "next-themes";
+import { WebglPlot, type WebglLine } from "webgl-plot";
+import Canvas from "../src/components/Canvas";
+
+const root = createRoot(document.body.appendChild(document.createElement("div")));
+const pauseRef = { current: true };
+const snapShotRef = { current: Array(6).fill(false) };
+const ref = React.createRef<{ updateData(row: number[]): void }>();
+const channels = [1];
+const render = (rate: number, pending: boolean, snapshot = 0, zoom = 1) => flushSync(() => {
+    root.render(<ThemeProvider defaultTheme="light">
+        <Canvas ref={ref} pauseRef={pauseRef} snapShotRef={snapShotRef}
+            currentSamplingRate={rate} ratePending={pending} currentSnapshot={snapshot}
+            isDisplay={pauseRef.current} selectedChannels={channels} Zoom={zoom} />
+    </ThemeProvider>);
+});
+
+let plot: WebglPlot;
+const update = WebglPlot.prototype.update;
+WebglPlot.prototype.update = function () {
+    plot = this;
+    update.call(this);
+};
+function check(ok: boolean, label: string) {
+    if (!ok) throw new Error(label);
+}
+
+try {
+    render(125, true);
+    const original = document.querySelector("canvas");
+    const line = () => plot.linesData[0] as WebglLine;
+    check(line().webglNumPoints === 500, "initial scale");
+    for (let i = 0; i < 2050; i++) ref.current!.updateData([i % 256, i === 500 ? -1 : 0.5]);
+    check(line().webglNumPoints === 2050 && line().getY(500) === -1, "provisional peak");
+    check(Math.abs(line().getX(1025) * line().scaleX + line().offsetX) < 1e-6, "squeezed X scale");
+    check(line().getY(0) === 0.5 && line().getY(2049) === 0.5, "both edges retained");
+    render(500, false);
+    check(document.querySelector("canvas") === original, "context reused");
+    check(line().webglNumPoints === 2000 && line().getY(500) === -1, "late lock");
+    check(Number.isNaN(line().getY(50)), "cursor gap");
+    ref.current!.updateData([2050 % 256, 0.25]);
+    check(line().getY(50) === 0.25, "next live row");
+    pauseRef.current = false;
+    render(500, false, 1, 2);
+    document.querySelector("main")!.style.width = "432px";
+    window.dispatchEvent(new Event("resize"));
+    check(document.querySelector("canvas")!.width === 432, "canvas resized");
+    check(line().getY(50) === 0.5 && line().getY(500) === -1, "paused snapshot on resize");
+    const beforeTheme = line();
+    flushSync(() => { window.dispatchEvent(new StorageEvent("storage", { key: "theme", newValue: "dark" })); });
+    check(line() !== beforeTheme && line().getY(500) === -1, "paused snapshot on theme change");
+    render(1000, false, 1);
+    check(line().getY(500) === -1, "removed snapshot falls back to retained live rows");
+    render(500, false, 0, 3);
+    check(line().getY(50) === 0.25 && plot!.gScaleY === 3, "paused zoom");
+    render(1000, false);
+    check(line().getY(2050) === 0.25 && Number.isNaN(line().getY(2051)), "no zero fill");
+    pauseRef.current = true;
+    render(125, true);
+    for (let i = 2051; i < 25000; i++) ref.current!.updateData([i % 256, 0.75]);
+    check(line().webglNumPoints <= 24000, "bounded if detection never resolves");
+    render(1000, false);
+    check(line().getY(999) === 0.75 && snapShotRef.current[4], "five windows after timeout");
+    document.title = "PASS";
+} catch (error) {
+    document.title = String(error);
+}
