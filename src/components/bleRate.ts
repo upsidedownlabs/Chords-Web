@@ -1,15 +1,95 @@
-const rates = [250, 500, 1000];
+// Feed whole notification counts, anchored at the first notification (its
+// samples predate the interval). Never time individual rows in a JS loop.
+export function createRateDetector(start: number, locked?: number, preview?: (rate: number) => void) {
+    let previous: { rate: number; rowsAfterMean: number; msAfterMean: number } | undefined;
+    let candidate: number | undefined;
+    let count = 0, samples = 0, sumX = 0, sumY = 0, sumXX = 0, sumXY = 0, sumYY = 0;
 
-export function createRateDetector(start: number) {
-    let previous: number | null = null;
-    return (samples: number, now: number) => {
-        // Browser timers can run late. Count samples per elapsed second,
-        // not per callback, and require two plausible windows in a row.
-        const perSecond = samples * 1000 / (now - start);
+    return (rows: number, now: number): number | null => {
+        if (!Number.isFinite(now) || now < start || !Number.isSafeInteger(rows) || rows <= 0) {
+            return null;
+        }
+        // Regress arrival time on sample index. Unlike measuring endpoints,
+        // this averages out BLE batching and event-loop jitter. Constant space.
+        const elapsed = now - start;
+        samples += rows;
+        count++;
+        sumX += samples;
+        sumY += elapsed;
+        sumXX += samples * samples;
+        sumXY += samples * elapsed;
+        sumYY += elapsed * elapsed;
+        const sparse = count === 1;
+        const complete = elapsed >= (sparse ? 1000 : 2000);
+        if (!complete && (!preview || count < 6 || elapsed < 600)) return null;
+        const xx = count * sumXX - sumX * sumX;
+        const xy = count * sumXY - sumX * sumY;
+        const rate = sparse ? samples * 1000 / elapsed : 1000 * xx / xy;
+        if (!complete) {
+            // Only preview a well-fitted line (R² >= .995), once per session.
+            const yy = count * sumYY - sumY * sumY;
+            if (xy > 0 && xy * xy >= 0.995 * xx * yy) {
+                preview?.(Math.max(1, Math.round(rate)));
+                preview = undefined;
+            }
+            return null;
+        }
+
+        preview = undefined;
+        const meanX = sumX / count, meanY = sumY / count;
+        const prior = previous;
+        previous = { rate, rowsAfterMean: samples - meanX, msAfterMean: elapsed - meanY };
         start = now;
-        const rate = rates.find(r => Math.abs(perSecond - r) <= r * 0.2) ?? null;
-        const confirmed = previous === rate;
-        previous = rate;
-        return confirmed ? rate : null;
+        count = samples = sumX = sumY = sumXX = sumXY = sumYY = 0;
+        if (!Number.isFinite(rate) || rate <= 0) {
+            previous = candidate = undefined;
+            return null;
+        }
+
+        // A pair of independent windows confirms startup. Once locked, require
+        // three consistent windows outside the dead band before retuning.
+        const close = locked && Math.abs(rate - locked) < locked * 0.012;
+        const tolerance = sparse && !locked ? 0.10 : 0.012;
+        if (close || !prior || Math.abs(rate - prior.rate) > prior.rate * tolerance) {
+            candidate = undefined;
+            return locked && Math.abs(rate - locked) <= locked * 0.18 ? locked : null;
+        }
+        // Slope between the centers of the windows, not their noisy edges.
+        const estimate = sparse ? (rate + prior.rate) / 2 :
+            1000 * (prior.rowsAfterMean + meanX) / (prior.msAfterMean + meanY);
+        if (Math.abs(rate - estimate) > estimate * tolerance) {
+            candidate = undefined;
+            return null;
+        }
+        if (locked && Math.abs(estimate - locked) < locked * 0.012) {
+            candidate = undefined;
+            return locked;
+        }
+        if (locked && (!candidate || Math.abs(candidate - estimate) > estimate * 0.008)) {
+            candidate = estimate;
+            return null;
+        }
+        candidate = undefined;
+        locked = Math.max(1, Math.round(estimate));
+        return locked;
     };
+}
+
+// Device IDs are origin-scoped. Keep them local and never fall back to a
+// shared device name, including when storage is blocked by browser policy.
+export function cachedBleRate(id?: string): number {
+    if (id) {
+        try {
+            const rate = Number(localStorage.getItem(`chords:ble-rate:${id}`));
+            if (Number.isSafeInteger(rate) && rate > 0) return rate;
+        } catch { /* Storage is optional. */ }
+    }
+    return 125;
+}
+
+export function rememberBleRate(id: string | undefined, rate: number): void {
+    if (!id || !Number.isSafeInteger(rate) || rate <= 0) return;
+    try {
+        localStorage.setItem(`chords:ble-rate:${id}`, String(rate));
+    } catch { /* The live measurement still applies. */ }
 }
