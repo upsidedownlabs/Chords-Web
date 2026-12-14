@@ -1,10 +1,9 @@
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
-import dotenv from "dotenv";
 
-// Load environment variables
-dotenv.config();
+// Local builds may use .env; CI supplies the repository owner directly.
+if (fs.existsSync('.env')) process.loadEnvFile();
 
 // Get `__dirname` equivalent in ES module
 const __filename = fileURLToPath(import.meta.url);
