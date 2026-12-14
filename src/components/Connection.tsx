@@ -66,6 +66,7 @@ import {
 interface ConnectionProps {
     onPauseChange: (pause: boolean) => void; // Callback to pass pause state to parent
     datastream: (data: number[]) => void;
+    resetPendingPlot: () => void;
     Connection: (isDeviceConnected: boolean) => void;
     FFT: (isDeviceConnected: boolean) => void;
     RepForge: (isDeviceConnected: boolean) => void;
@@ -114,6 +115,7 @@ let bleClosing: Promise<void> | null = null;
 const Connection: React.FC<ConnectionProps> = ({
     onPauseChange,
     datastream,
+    resetPendingPlot,
     Connection,
     FFT,
     RepForge,
@@ -972,6 +974,7 @@ const Connection: React.FC<ConnectionProps> = ({
             portRef.current = port;
 
             void refreshDatasets();
+            resetPendingPlot();
             readData();
 
             await navigator.wakeLock.request("screen");
@@ -1018,6 +1021,7 @@ const Connection: React.FC<ConnectionProps> = ({
     };
 
     const disconnectDevice = async (): Promise<void> => {
+        resetPendingPlot();
         stopRecording();
         try {
             if (portRef.current) {
@@ -1252,6 +1256,7 @@ const Connection: React.FC<ConnectionProps> = ({
                 return;
             }
             bleRef.current = stream;
+            resetPendingPlot();
 
             const service = await server.getPrimaryService(SERVICE_UUID);
             const controlChar = await service.getCharacteristic(CONTROL_CHAR_UUID);
@@ -1374,6 +1379,7 @@ const Connection: React.FC<ConnectionProps> = ({
         } catch (error) {
             if (stream && bleRef.current === stream) {
                 bleRef.current = null;
+                resetPendingPlot();
                 setRatePending(false);
                 imuCharRef.current = null;
                 setBatteryLevel(null);
@@ -1394,6 +1400,7 @@ const Connection: React.FC<ConnectionProps> = ({
         const stream = bleRef.current;
         if (!stream) return bleClosing ?? undefined;
         bleRef.current = null;
+        resetPendingPlot();
         setRatePending(false);
         imuCharRef.current = null;
         bleClosing = stream.close().finally(() => {

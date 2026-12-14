@@ -75,7 +75,9 @@ function mount(storage = new Map(), { serial, scheduleTimeout = setTimeout } = {
     new Function('exports', 'require', 'navigator', 'Worker', 'setInterval', 'performance', 'setTimeout', code)(mod,
         id => id === './bleNotifications' ? ble : id === './bleRate' ? rate : mocks, nav,
         class { postMessage() {} addEventListener() {} }, fn => { timers.push(fn); }, clock, scheduleTimeout);
+    const resets = [];
     const render = () => { stateIndex = 0; effects.length = 0; return mod.default(new Proxy({ selectedChannels: [1], datastream: row => rows.push(row),
+        resetPendingPlot: () => resets.push(rows.length),
         setCurrentSamplingRate: r => rates.push(r), setRatePending: v => pending.push(v) }, { get: (obj, k) => obj[k] ?? noop })); };
     const ui = render();
     const unmount = effects.find(fn => fn.toString().includes('mountedRef.current = true'))();
@@ -83,8 +85,17 @@ function mount(storage = new Map(), { serial, scheduleTimeout = setTimeout } = {
         const { isLoading, isfftLoading } = render();
         return { serial: isLoading, ble: isfftLoading };
     };
-    return { ui, bluetooth, server, device, unmount, clock, emit, rates, pending, errors, rows, timers, nav, loading };
+    return { ui, bluetooth, server, device, unmount, clock, emit, rates, pending, errors, rows, timers, nav, loading, resets };
 }
+
+test('pending display rows are cleared before the first notification and after disconnect', async () => {
+    const { ui, resets, rows } = mount();
+    await ui.connectBLE();
+    assert.ok(rows.length > 0);
+    assert.deepEqual(resets, [0]);
+    await ui.disconnect();
+    assert.deepEqual(resets, [0, rows.length]);
+});
 
 test('a pending stop blocks reconnect to the same server and double clicks open one picker', async () => {
     const { ui, bluetooth, server } = mount();
