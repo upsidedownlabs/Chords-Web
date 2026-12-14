@@ -1,5 +1,5 @@
 'use client';
-import { captureLines, restoreLines, type FrozenLines } from "./frozenPlot";
+import { captureLines, restoreLines, plotRate, type FrozenLines } from "./frozenPlot";
 import { Spectrum } from "./spectrum";
 import React, {
     useEffect,
@@ -36,11 +36,12 @@ const FFT = forwardRef(
             currentSnapshot,
             selectedChannel,
             timeBase = 4,
-            currentSamplingRate,
+            currentSamplingRate: deviceRate,
             Zoom,
         }: CanvasProps,
         ref
     ) => {
+        const currentSamplingRate = plotRate(deviceRate);
         const [fftData, setFftData] = useState<number[][]>([[]]);
         const fftSize = Spectrum.sizeFor(currentSamplingRate);
         const spectrum = useRef<Spectrum | null>(null);
@@ -211,10 +212,11 @@ const FFT = forwardRef(
             line.setY(currentPos, data);
 
             // Clear next point
-            const clearPosition = Math.ceil((currentPos + dataPointCountRef.current / 100) % line.numPoints);
-            line.setY(clearPosition, NaN);
+            const clearPosition = (currentPos + Math.ceil(line.numPoints / 100)) % line.numPoints;
+            if (clearPosition !== currentPos) line.setY(clearPosition, NaN);
 
-            sweepPositions.current[0] = (currentPos + 1) % line.numPoints;        }, []);
+            sweepPositions.current[0] = (currentPos + 1) % line.numPoints;
+        }, []);
 
         useImperativeHandle(
             ref,

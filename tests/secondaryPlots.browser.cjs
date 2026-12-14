@@ -41,6 +41,9 @@ const bundle = buildSync({ bundle: true, write: false, stdin: {
         pauseRef.current = true;
         for(let i=start; i<start+count; i++) ref.current.updateData([i%256, i+1]);
     };
+    window.beats = rate => {
+        for (let i=0; i<rate*12; i++) ref.current.updateData([i%256, (i%rate===0) ? 1 : 0]);
+    };
     window.pause = () => pauseRef.current = false;
     window.inspect = () => [snapShotRef.current.filter(Boolean).length,
         ...[0,9,10,50].map(i=>lines[0].getY(i)), lines[1]?.getY(0)];
@@ -98,6 +101,31 @@ const bundle = buildSync({ bundle: true, write: false, stdin: {
                 console.log('FFT magnitudes after rate changes', magnitudes);
                 assert.ok(magnitudes.every(value => value > 1));
             }
+            if (name === 'ECG') {
+                const rates = await page.evaluate(async () => {
+                    const results = [];
+                    for (const rate of [250, 500, 1000]) {
+                        render('ECG',0,rate); await frames();
+                        beats(rate); await frames();
+                        results.push(document.querySelector('span').textContent);
+                        render('ECG',0,rate,4); await frames();
+                        results.push(document.querySelector('span').textContent);
+                    }
+                    return results;
+                });
+                console.log('BPM before/after time base',rates);
+                assert.ok(rates.every(bpm => bpm==='60'));
+            }
+            const sizes = await page.evaluate(async name => {
+                const counts = [];
+                for (const rate of [0, 0.1, NaN, Infinity, Number.MAX_VALUE]) {
+                    render(name,0,rate); await frames();
+                    feed(0,1); await frames();
+                    counts.push(lines[0].numPoints);
+                }
+                return counts;
+            }, name);
+            assert.deepEqual(sizes,[500,1,500,500,500]);
             await page.close();
         }
     } finally { await browser.close(); }

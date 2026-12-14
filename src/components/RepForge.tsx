@@ -1,5 +1,5 @@
 'use client';
-import { captureLines, restoreLines, type FrozenLines } from "./frozenPlot";
+import { captureLines, restoreLines, plotRate, type FrozenLines } from "./frozenPlot";
 import React, {
     useEffect,
     useRef,
@@ -83,11 +83,6 @@ class EnvelopeFilter {
     }
 }
 
-// Default number of points per line (2s @ 500Hz) used until the real
-// sampling rate / timeBase are known. Kept short rather than a long sweep
-// window so the trace fills the full available width quickly instead of
-// leaving a visible blank gap after connecting or changing channels.
-const DEFAULT_RATE = 500;
 const DEFAULT_TIME_BASE_SECONDS = 2;
 
 const NUM_SNAPSHOT_BUFFERS = 6;
@@ -106,7 +101,7 @@ const RepForge = forwardRef(
         // Compare ordered channel IDs, not the parent array's identity.
         const channelKey = channels.join(',');
         const selectedChannels = React.useMemo(() => channelKey ? channelKey.split(',').map(Number) : [], [channelKey]);
-        const rate = currentSamplingRate > 0 ? currentSamplingRate : DEFAULT_RATE;
+        const rate = plotRate(currentSamplingRate);
         const previousRate = useRef(rate);
         const envelopeSize = Math.max(1, Math.round(rate * 0.128)); // 64 samples at 500 Hz
         const frozenRef = useRef<{ lines: FrozenLines; bands: number[] } | null>(null);
@@ -114,7 +109,7 @@ const RepForge = forwardRef(
         // Window size in samples, kept in sync with timeBase/currentSamplingRate
         // (see the reset effect below) so the Time-Base control in the toolbar
         // actually changes how much data Rep-Forge shows, same as Chords Visualizer.
-        const dataPointCountRef = useRef<number>(DEFAULT_RATE * timeBase);
+        const dataPointCountRef = useRef<number>(rate * timeBase);
         const sweepPositions = useRef<number[]>([]);
         const wglpRefs = useRef<WebglPlot[]>([]);
         const linesRefs = useRef<WebglLine[][]>([]); // [channelIndex] -> [rawLine, envelopeLine]
@@ -833,10 +828,12 @@ const RepForge = forwardRef(
                             console.warn(`Error plotting data for line ${index} at position ${currentPos}:`, error);
                         }
 
-                        const clearPosition = Math.ceil((currentPos + dataPointCountRef.current / 100) % line1.numPoints);
+                        const clearPosition = (currentPos + Math.ceil(line1.numPoints / 100)) % line1.numPoints;
                         try {
-                            line1.setY(clearPosition, NaN);
-                            line2.setY(clearPosition, NaN);
+                            if (clearPosition !== currentPos) {
+                                line1.setY(clearPosition, NaN);
+                                line2.setY(clearPosition, NaN);
+                            }
                         } catch (error) {
                             console.warn(`Error clearing data at position ${clearPosition} for line ${index}:`, error);
                         }
