@@ -625,14 +625,14 @@ const Connection: React.FC<ConnectionProps> = ({
         if (reply?.allData) setDatasets(reply.allData);
     };
 
-    const downloadRecording = async (filename?: string) => {
+    const downloadRecording = async (filename?: string, useSelection = false) => {
         if (isRecordingRef.current) {
             toast.warning("Stop recording before downloading files.");
             return;
         }
         const channels = FFTDeviceConnected || ECGDeviceConnected ? [selectedChannel] : selectedChannels;
         const reply = await requestRecording(filename ? 'saveDataByFilename' : 'saveAsZip', {
-            filename, selectedChannels: channels,
+            filename, selectedChannels: useSelection ? channels : undefined,
         });
         if (reply?.blob) {
             saveAs(reply.blob, filename ?? 'ChordsWeb.zip');
@@ -2191,8 +2191,13 @@ const Connection: React.FC<ConnectionProps> = ({
                                                     </span>
 
                                                     <div className="flex space-x-2">
-                                                        {/* Save file by filename */}
+                                                        {!/-Accel(?:-\d+)?\.csv$/i.test(dataset) && (
+                                                            <Button onClick={() => downloadRecording(dataset, true)} variant="outline">
+                                                                Selected channels
+                                                            </Button>
+                                                        )}
                                                         <Button
+                                                            aria-label={`Download all columns of ${dataset}`}
                                                             onClick={() => downloadRecording(dataset)}
                                                             className="rounded-xl px-4"
                                                         >

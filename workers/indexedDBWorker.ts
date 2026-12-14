@@ -168,60 +168,34 @@ const writeToIndexedDB = (db: IDBDatabase, data: number[][], filename: string, c
         files.put(metadata);
     });
 
-const csvRows = (data: number[][], selectedChannels: number[], columns?: string[]): string[] => {
-    // Files with their own columns (accelerometer) are stored row by row as
-    // written: Counter followed by those columns.
-    if (columns) {
-        return data
-            .filter((item) => Array.isArray(item) && item.length > 0)
-            .map((item: number[]) => item.join(","));
-    }
-
-    return data
-        .filter((item, index) => {
-            if (!item || !Array.isArray(item) || item.length === 0) {
-                console.warn(`Skipping invalid data at index ${index}:`, item);
-                return false;
-            }
-            return true;
-        })
-        .map((item, index) => {
-            const filteredRow = [
-                item[0], // Counter
-                // Each recorded row stores every device channel in order
-                // (item[1] = channel 1, item[2] = channel 2, ...), regardless
-                // of which channels were selected. Index by the actual
-                // channel number here, not by position in selectedChannels —
-                // otherwise a non-contiguous or reordered selection (e.g.
-                // channels [2, 4]) pulls data from the wrong columns.
-                ...selectedChannels.map((channel, i) => {
-                    if (channel && item[channel] !== undefined) {
-                        return item[channel];
-                    } else {
-                        console.warn(`Missing data for channel ${channel} in item ${index}:`, item);
-                        return "";
-                    }
-                }),
-            ];
-
-            return filteredRow
-                .map((field) => (field !== undefined && field !== null ? JSON.stringify(field) : ""))
-                .join(",");
-        });
-};
-
-// Format one chunk at a time so the archive retains CSV, not every raw row.
-const readCSV = async (chunks: IDBObjectStore, metadata: FileMetadata, selectedChannels: number[]) => {
+// Only a deliberate export selection projects signal rows. The current
+// device/view cannot describe earlier sessions or accelerometer files.
+const readCSV = async (chunks: IDBObjectStore, metadata: FileMetadata, selectedChannels?: number[]) => {
     const { filename, columns, totalChunks, totalRecords } = metadata;
     if (!totalRecords) throw new Error(`No data found for '${filename}'.`);
-    const header = columns ?? selectedChannels.map(channel => `Channel${channel}`);
-    const parts = [['Counter', ...header].join(',')];
+    const selection = columns ? undefined : selectedChannels;
+    const parts: string[] = [];
     let count = 0;
+    let width = columns?.length;
     for (let i = 0; i < totalChunks; i++) {
         const chunk = await resultOf(chunks.get([filename, i]));
         if (!Array.isArray(chunk?.data)) throw new Error(`Incomplete data for '${filename}'.`);
-        count += chunk.data.length;
-        const rows = csvRows(chunk.data, selectedChannels, columns);
+        const rows: string[] = [];
+        for (const row of chunk.data) {
+            if (!Array.isArray(row) || row.length < 2) throw new Error(`Invalid row in '${filename}'.`);
+            width ??= row.length - 1;
+            if (row.length !== width + 1) throw new Error(`Inconsistent columns in '${filename}'.`);
+            if (!count) {
+                if (selection && (!selection.length || selection.some(n => !Number.isInteger(n) || n < 1 || n >= row.length))) {
+                    throw new Error(`Selected channels unavailable in '${filename}'. Download all channels instead.`);
+                }
+                const header = columns ?? (selection ?? Array.from({ length: width }, (_, j) => j + 1))
+                    .map(n => `Channel${n}`);
+                parts.push(['Counter', ...header].join(','));
+            }
+            rows.push(selection ? [row[0], ...selection.map(n => row[n])].join(',') : row.join(','));
+            count++;
+        }
         if (rows.length) parts.push(rows.join('\n'));
     }
     if (count !== totalRecords) throw new Error(`Incomplete data for '${filename}'.`);
@@ -236,7 +210,7 @@ const recordingFolderName = (filename: string) =>
     filename.replace(/\.csv$/i, "").replace(/-Accel(?=(-\d+)?$)/, "");
 
 // Function to save all data as a ZIP file
-const saveAllDataAsZip = async (db: IDBDatabase, selectedChannels: number[]): Promise<Blob> => {
+const saveAllDataAsZip = async (db: IDBDatabase, selectedChannels?: number[]): Promise<Blob> => {
     const zip = new JSZip();
     // The file list and every entry must share a snapshot, even across tabs.
     await recordingTransaction(db, 'readonly', async (files, chunks) => {
@@ -250,7 +224,7 @@ const saveAllDataAsZip = async (db: IDBDatabase, selectedChannels: number[]): Pr
     return zip.generateAsync({ type: "blob" });
 };
 
-const saveDataByFilename = async (db: IDBDatabase, filename: string, selectedChannels: number[]) => {
+const saveDataByFilename = async (db: IDBDatabase, filename: string, selectedChannels?: number[]) => {
     const csv = await recordingTransaction(db, 'readonly', async (files, chunks) => {
         const metadata = await resultOf(files.get(filename));
         if (!metadata) throw new Error(`No data found for '${filename}'.`);

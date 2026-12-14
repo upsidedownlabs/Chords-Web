@@ -188,3 +188,23 @@ integration('delete removes the chunks too and a failed export does not stall th
     assert.deepEqual((await send('getFileCountFromIndexedDB')).allData, []);
     assert.equal((await send('write', { filename, data: [[0, 4]] })).success, true);
 });
+
+integration('mixed sessions default to each file’s own channels for CSV and ZIP', async () => {
+    const send = worker();
+    const files = [
+        ['Wide.csv', [3, 11, 22, 33, 44], 'Counter,Channel1,Channel2,Channel3,Channel4\n3,11,22,33,44'],
+        ['Single.csv', [4, 55], 'Counter,Channel1\n4,55'],
+    ];
+    for (const [filename, row] of files) await send('write', { filename, data: [row] });
+    const archive = await send('saveAsZip');
+    assert.ok(archive.success, archive.error);
+    const zip = await JSZip.loadAsync(await archive.blob.arrayBuffer());
+    for (const [filename, , expected] of files) {
+        const csv = await send('saveDataByFilename', { filename });
+        assert.equal(await csv.blob.text(), expected);
+        assert.equal(await zip.file(`${filename.slice(0, -4)}/${filename}`).async('string'), expected);
+    }
+    const selected = await send('saveDataByFilename', { filename: 'Wide.csv', selectedChannels: [4, 2] });
+    assert.equal(await selected.blob.text(), 'Counter,Channel4,Channel2\n3,44,22');
+    assert.equal((await send('saveDataByFilename', { filename: 'Single.csv', selectedChannels: [4] })).success, false);
+});

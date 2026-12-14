@@ -43,7 +43,7 @@ function mount(datastream = noop) {
         id => id === './plotTiming' ? require('./plotTiming.cjs') : mocks, Worker);
     function render() {
         index = 0;
-        return mod.default(new Proxy({ selectedChannels: [1], datastream }, { get: (obj, k) => obj[k] ?? noop }));
+        return mod.default(new Proxy({ selectedChannels: [1], selectedChannel: 1, datastream }, { get: (obj, k) => obj[k] ?? noop }));
     }
     const ui = render();
     ui.deviceConfigRef.current = { sampleLength: 3, maxChannels: 1 };
@@ -159,4 +159,12 @@ test('serial EOF saves a single row and the next session starts empty', async ()
         await ui.readData();
     }
     assert.deepEqual(writes(messages).map(m => m.data), [[[5, 5]], [[6, 6]]]);
+});
+
+test('only an explicit selection download sends live channels', () => {
+    const { ui, messages } = mount();
+    ui.downloadRecording('Wide.csv');
+    ui.downloadRecording();
+    ui.downloadRecording('Wide.csv', true);
+    assert.deepEqual(messages.map(m => m.selectedChannels), [undefined, undefined, [1]]);
 });
