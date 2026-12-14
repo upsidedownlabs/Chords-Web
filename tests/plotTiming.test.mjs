@@ -45,6 +45,58 @@ test("forward IMU gaps retain elapsed periods; ambiguous jumps break once", () =
         .flatMap(x => Array(10).fill(x === null ? null : x / 32768)));
 });
 
+for (const stride of [1, 2]) {
+    test(`ten IMU rows per 200 ms with stride ${stride} preserve ${stride * 50} Hz`, () => {
+        const arrivals = Array.from({ length: 212 }, (_, i) => i * 200 + ([6, 181, 211].includes(i) ? 30 : 0));
+        const clock = new AccelClock();
+        const rows = burst(10).map((row, i) => [(250 + i * stride) % 256, ...row.slice(1)]);
+        for (let i = 0; i < arrivals.length - 1; i++) {
+            const dropped = clock.receive(rows, arrivals[i]);
+            if (stride === 2) assert.equal(dropped, 0, `display drops at ${arrivals[i]} ms`);
+            ticks(clock, arrivals[i + 1] - arrivals[i]);
+        }
+
+        assert.equal(clock.receive(rows, arrivals.at(-1)), 0);
+        const expected = rows.flatMap(([, x], i) => stride === 1
+            ? Array(20).fill(x / 32768)
+            : [...Array(10).fill(x / 32768), ...Array(i < rows.length - 1 ? 10 : 0).fill(null)]);
+        const plotted = ticks(clock, 201);
+        assert.deepEqual(plotted.slice(0, 21), expected.slice(0, 21));
+        assert.deepEqual(plotted, [...expected, ...Array(201 - expected.length).fill(null)]);
+    });
+}
+
+for (const warm of [false, true]) {
+    test(`sparse 1.6 s bursts preserve all 73 periods and expire (warm: ${warm})`, () => {
+        const clock = new AccelClock();
+        if (warm) {
+            for (let ms = 0; ms <= 1000; ms += 200) {
+                clock.receive(burst(10), ms);
+                ticks(clock, 200);
+            }
+        }
+        for (let k = 0; k < 8; k++) {
+            const rows = burst(10).map(([, x], i) => [(250 + i * 8) % 256, x + 10 * k, 0, 0]);
+            assert.equal(clock.receive(rows, (warm ? 2600 : 0) + k * 1600), 0);
+            const plotted = ticks(clock, 1600);
+            assert.equal(plotted[0], rows[0][1] / 32768);
+            if (warm || k >= 2) {
+                const expected = rows.flatMap(([, x]) => [...Array(20).fill(x / 32768), ...Array(140).fill(null)]);
+                assert.deepEqual(plotted, expected);
+            }
+        }
+    });
+}
+
+test("a real outage before lock discards the previous sparse packet and held row", () => {
+    const clock = new AccelClock();
+    const packet = burst(10).map(([, x], i) => [i * 8, x, 0, 0]);
+    clock.receive(packet, 0);
+    assert.equal(clock.tick(1000)[0], 1 / 32768);
+    assert.equal(clock.receive(packet.map(([n, x]) => [n, x + 10, 0, 0]), 4000), 9);
+    assert.deepEqual(ticks(clock, 12), [null, ...Array(10).fill(11 / 32768), null]);
+});
+
 test("every supported IMU and signal rate displays the latest due row after detection", () => {
     for (const imu of [10, 25, 50, 100, 200, 400]) {
         for (const signal of [250, 500, 1000]) {
