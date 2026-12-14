@@ -1,0 +1,84 @@
+// NODE_PATH=/path/to/playwright-core/node_modules CHROME_BIN=/path/to/chrome node tests/primaryStartup.browser.cjs
+const assert = require('node:assert/strict');
+const { chromium } = require('playwright-core');
+const { build } = require('esbuild');
+
+// Replace device controls and unrelated views, but exercise the actual DataPass
+// mount boundary, Canvas, Sweep, AccelClock and WebGL in React Strict Mode.
+async function run() {
+    const bundle = await build({ bundle: true, write: false, stdin: {
+        resolveDir: process.cwd(), loader: 'jsx', contents: `
+        import React from 'react';
+        import { createRoot } from 'react-dom/client';
+        import { flushSync } from 'react-dom';
+        import { WebglPlot } from 'webgl-plot';
+        import DataPass from './src/components/DataPass';
+        import { Sweep } from './src/components/plotTiming';
+        window.primarySweep = Sweep;
+        const plots = {};
+        const update = WebglPlot.prototype.update;
+        WebglPlot.prototype.update = function () {
+            plots[this.webgl.canvas.id || 'imu'] = this;
+            update.call(this);
+        };
+        flushSync(() => createRoot(document.querySelector('div')).render(<React.StrictMode><DataPass /></React.StrictMode>));
+        window.start = async (first) => {
+            const source = window.controls;
+            source.setCurrentSamplingRate(125);
+            source.setRatePending(true);
+            source.accelstream([[0, 16384, 0, 0], [1, 8192, 0, 0]]);
+            source.datastream([0, first]);
+            source.datastream([1, -0.125]);
+            // Simulate a pending START write; no Canvas ref yet.
+            await new Promise(resolve => setTimeout(resolve, 60));
+            source.accelstream([[2, 0, 0, 0]]);
+            source.datastream([2, 0.25]);
+            flushSync(() => {
+                source.Accel(true);
+                source.Connection(true);
+            });
+            source.datastream([3, 0.375]);
+            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            const line = plots.canvas1.linesData[0];
+            return [line.webglNumPoints, ...[0,1,2,3].map(i => line.getY(i)), plots.imu.linesData[0].getY(2)];
+        };
+        window.stop = () => flushSync(() => controls.Connection(false));`,
+    }, plugins: [{ name: 'controls', setup(builder) {
+        builder.onResolve({ filter: /^\.\/(Connection|Steps|Navbar|FFT|RepForge|ECG)$/ }, args =>
+            ({ path: args.path, namespace: 'standin' }));
+        builder.onLoad({ filter: /.*/, namespace: 'standin' }, args => ({ contents: args.path === './Connection'
+            ? 'export default props => { window.controls = props; return null; }'
+            : 'export default () => null;' }));
+    } }] });
+    const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN, args: ['--enable-unsafe-swiftshader'] });
+    try {
+        const page = await browser.newPage();
+        page.on('pageerror', error => { console.error(error); process.exitCode = 1; });
+        await page.route('http://localhost/**', route => route.fulfill({ contentType: 'text/html', body: '<style>main,div{height:200px}</style><div></div>' }));
+        await page.goto('http://localhost/');
+        await page.addScriptTag({ content: bundle.outputFiles[0].text });
+        for (const first of [0.5, -0.5]) {
+            await page.evaluate(() => {
+                // A failed setup can produce both streams without ever mounting.
+                controls.datastream([255, 1]);
+                controls.accelstream([[255, -32768, 0, 0]]);
+                controls.resetPendingPlot();
+            });
+            assert.deepEqual(await page.evaluate(value => start(value), first), [500, first, -0.125, 0.25, 0.375, 0.5]);
+            await page.evaluate(() => stop());
+        }
+        await page.evaluate(() => {
+            const proto = window.primarySweep.prototype;
+            const original = proto.push;
+            proto.push = function (row, ...args) {
+                if (row[0] === 0) throw new Error('test: drawing first row failed');
+                return original.call(this, row, ...args);
+            };
+        });
+        assert.deepEqual((await page.evaluate(() => start(1))).slice(0, 4), [500, -0.125, 0.25, 0.375]);
+        console.log('PASS: startup batches, reconnect, failed setup and display error isolation');
+    } finally {
+        await browser.close();
+    }
+}
+run().catch(error => { console.error(error); process.exitCode = 1; });

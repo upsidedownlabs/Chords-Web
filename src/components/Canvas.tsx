@@ -83,18 +83,19 @@ const Canvas = forwardRef(
         const channelKey = selectedChannels.join(",");
         const widestBleWindow = Math.max(points, Math.round(1000 * timeBase));
 
+        const source = useRef({ channelKey, snapShotRef, accelEnabled });
         useLayoutEffect(() => {
-            sweep.current = null;
-        }, [channelKey, snapShotRef]);
-
-        useLayoutEffect(() => {
-            if (sweep.current) sweep.current.reframe(points, ratePending);
-            else sweep.current = new Sweep(points, snapShotRef.current, ratePending);
-        }, [points, ratePending, channelKey, snapShotRef]);
-
-        useLayoutEffect(() => {
-            accelClock.current = new AccelClock();
-        }, [accelEnabled]);
+            // Strict Mode can replay mount effects after the parent has already
+            // delivered startup rows. Only reset when the source really changes.
+            const last = source.current;
+            if (!sweep.current || last.channelKey !== channelKey || last.snapShotRef !== snapShotRef) {
+                sweep.current = new Sweep(points, snapShotRef.current, ratePending);
+            } else {
+                sweep.current.reframe(points, ratePending);
+            }
+            if (last.accelEnabled !== accelEnabled) accelClock.current = new AccelClock();
+            source.current = { channelKey, snapShotRef, accelEnabled };
+        }, [points, ratePending, channelKey, snapShotRef, accelEnabled]);
 
         const writePoint = (position: number, row?: number[]) => {
             plots.current.forEach(({ line }, i) => line.setY(position, row?.[i] ?? NaN));
@@ -140,9 +141,9 @@ const Canvas = forwardRef(
                         repaint();
                     }
                 },
-                updateAccel(rows: ImuRow[]) {
+                updateAccel(rows: ImuRow[], arrival = performance.now()) {
                     if (!accelEnabled || !pauseRef.current || !rows.length) return;
-                    const dropped = accelClock.current.receive(rows, performance.now());
+                    const dropped = accelClock.current.receive(rows, arrival);
                     if (dropped) console.warn(`ACCEL plot skipped ${dropped} queued readings; raw recording unaffected`);
                 },
             })

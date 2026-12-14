@@ -3,7 +3,7 @@
 import type { ImuRow } from "./plotTiming";
 import Connection from "./Connection";
 import Steps from "./Steps";
-import React, { useState, useCallback, useRef } from "react";
+import React, { useState, useCallback, useLayoutEffect, useRef } from "react";
 import Canvas from "./Canvas";
 import Navbar from "./Navbar"; // Import the Navbar
 import FFT from "./FFT"; // Import the FFT
@@ -11,6 +11,10 @@ import RepForge from "./RepForge"; // Import the RepForge view
 import ECG from "./ECG"; // Import the ECG (heart rate) view
 
 export type BitSelection = 10 | 12 | 14 | 16;
+
+type PendingPlotEvent = { signal: number[] } | { motion: ImuRow[]; arrival: number };
+// Bound a stalled START write independently of the recording path.
+const MAX_STARTUP_ROWS = 24_000;
 
 const DataPass = () => {
   const [selectedBits, setSelectedBits] = useState<BitSelection>(10); // Default to 10
@@ -35,16 +39,44 @@ const DataPass = () => {
     pauseRef.current = newPauseState;
   };
   const snapShotRef = useRef<boolean[]>(Array(6).fill(false));
+  // Notifications can precede the START acknowledgement and React commit.
+  // Preserve their interleaving and arrival times, not just the last packet.
+  const startup = useRef<{ events: PendingPlotEvent[]; count: number }>({ events: [], count: 0 });
+  const resetPendingPlot = useCallback(() => {
+    startup.current = { events: [], count: 0 };
+  }, []);
+  const enqueue = useCallback((event: PendingPlotEvent) => {
+    const queue = startup.current;
+    const count = "signal" in event ? 1 : event.motion.length;
+    if (queue.count + count <= MAX_STARTUP_ROWS) queue.events.push(event);
+    else if (queue.count <= MAX_STARTUP_ROWS) console.warn("Startup plot buffer full; skipping display rows");
+    queue.count += count;
+  }, []);
   const datastream = useCallback((data: number[]) => {
-    if (canvasRef.current) {
-      canvasRef.current.updateData(data); // Assuming data is the new data to be displayed
-    }
-  }, []);
-  // Accelerometer samples go to the Chords visualizer only; the other views
-  // have no accelerometer panel, so `updateAccel` is absent there.
+    if (canvasRef.current) canvasRef.current.updateData(data);
+    else enqueue({ signal: data });
+  }, [enqueue]);
   const accelstream = useCallback((rows: ImuRow[]) => {
-    canvasRef.current?.updateAccel?.(rows);
-  }, []);
+    if (canvasRef.current) canvasRef.current.updateAccel?.(rows);
+    else enqueue({ motion: rows, arrival: performance.now() });
+  }, [enqueue]);
+  useLayoutEffect(() => {
+    const canvas = canvasRef.current;
+    if (!isConnected || !canvas || currentSamplingRate <= 0) return;
+    const { events } = startup.current;
+    resetPendingPlot();
+    let warned = false;
+    for (const event of events) {
+      try {
+        if ("signal" in event) canvas.updateData(event.signal);
+        else canvas.updateAccel(event.motion, event.arrival);
+      } catch (error) {
+        // A failed drawing callback must not tear down the acquisition tree.
+        if (!warned) console.warn("Startup plot update failed:", error);
+        warned = true;
+      }
+    }
+  }, [isConnected, currentSamplingRate, resetPendingPlot]);
   return (
     <div className="flex flex-col h-screen m-0 p-0 bg-g ">
       <div className="bg-highlight">
@@ -107,13 +139,12 @@ const DataPass = () => {
       <Connection
         onPauseChange={handlePauseChange}
         snapShotRef={snapShotRef}
-        datastream={datastream}
+        {...{ datastream, accelstream, resetPendingPlot }}
         Connection={setIsConnected}
         FFT={setFFTConnected}
         RepForge={setRepForgeConnected}
         ECG={setECGConnected}
         Accel={setAccelAvailable}
-        accelstream={accelstream}
         selectedChannel={selectedChannel}
         setSelectedChannel={setSelectedChannel}
         selectedBits={selectedBits}
