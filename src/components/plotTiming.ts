@@ -68,14 +68,16 @@ export class AccelClock {
         if (elapsed >= (this.firstWindow ? 40 : 1000) && this.signalTicks) {
             this.estimatedSignalRate = this.signalTicks * 1000 / elapsed;
         }
-        if (elapsed >= (this.firstWindow ? 40 : 1000) && rest > 0) {
+        // A faster startup cadence can drain a large FIFO immediately. A
+        // slowdown still needs corroboration from a second interval.
+        if (elapsed >= (this.firstWindow ? 40 : 1000) && (rest > 0 || this.firstWindow)) {
             const measured = this.count * 1000 / elapsed;
             const nominal = nearestRate(measured);
-            const other = (this.count - this.longestRows) * 1000 / rest;
+            const other = rest > 0 ? (this.count - this.longestRows) * 1000 / rest : 0;
             // Ignore a single late notification masquerading as a slowdown.
             // Use the nominal band only for startup and ODR change detection;
             // rounding the settled playback rate creates unbounded drift.
-            const consistent = nearestRate(other) === nominal && measured >= 0.95 * other;
+            const consistent = rest > 0 && nearestRate(other) === nominal && measured >= 0.95 * other;
             if (consistent || nominal > nearestRate(this.rate)) {
                 if (nominal !== nearestRate(this.rate)) {
                     this.lastUnderrun = undefined;
@@ -90,10 +92,12 @@ export class AccelClock {
                 this.rate = elapsed < 1000 ? nominal : measured;
                 if (this.rate !== nominal) this.buffered = true;
             }
-            if (elapsed >= 1000) {
+            if (elapsed >= 1000 && rest > 0) {
                 this.start = now;
                 this.count = 0;
                 this.signalTicks = 0;
+                // Startup catch-up can underrun once without indicating drift.
+                if (this.firstWindow) this.lastUnderrun = undefined;
                 this.firstWindow = false;
                 this.longestMs = 0;
             }
@@ -106,7 +110,8 @@ export class AccelClock {
             for (let j = 0; j < gaps; j++) this.queue.push(null);
             this.queue.push([scale(x), scale(y), scale(z)]);
         });
-        const limit = Math.max(32, Math.ceil(nearestRate(this.rate) / 2));
+        // Allow a complete notification plus one waiting for clock priming.
+        const limit = Math.max(32, Math.ceil(nearestRate(this.rate) / 2), 2 * rows.length);
         if (this.queue.length > limit) {
             dropped += this.queue.splice(0, this.queue.length - limit).filter(Boolean).length;
         }

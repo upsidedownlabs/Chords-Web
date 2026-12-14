@@ -92,10 +92,18 @@ test("rate measurement excludes the first batch and adapts to ODR changes", () =
     assert.deepEqual(ticks(clock, 7).slice(5), [1 / 32768, 2 / 32768]);
 });
 
+test("a 420-byte first notification plays from the first row through expiry", () => {
+    const clock = new AccelClock();
+    assert.equal(clock.receive(burst(60), 0), 0);
+    assert.deepEqual(ticks(clock, 600), burst(60).flatMap(([, x]) => Array(10).fill(x / 32768)));
+    assert.equal(clock.tick(1000), null);
+});
+
 test("bounded backlog reports evictions and breaks the trace before fresh data", () => {
     const clock = new AccelClock();
-    assert.equal(clock.receive(burst(60), 0), 10);
-    assert.deepEqual(ticks(clock, 2), [null, 11 / 32768]);
+    for (let i = 0; i < 5; i++) assert.equal(clock.receive(burst(10), 0), 0);
+    assert.equal(clock.receive(burst(10), 0), 10);
+    assert.deepEqual(ticks(clock, 2), [null, 1 / 32768]);
 });
 
 test("in-packet discontinuities break the trace; packet resets and byte wrap do not", () => {
