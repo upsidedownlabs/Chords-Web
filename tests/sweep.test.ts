@@ -31,7 +31,8 @@ test("late lock repartitions complete snapshots and continues at the live cursor
     }
     assert.deepEqual(sweep.at(0, 49), [2049, 2049]);
     assert.equal(sweep.at(0, 50), undefined);
-    assert.deepEqual(sweep.at(0, 51), [1051, 1051]);
+    for (let i = 51; i < 60; i++) assert.equal(sweep.at(0, i), undefined);
+    assert.deepEqual(sweep.at(0, 60), [1060, 1060]);
     push(2051);
     assert.deepEqual(sweep.at(0, 50), [NaN, 2050]);
     assert.deepEqual(sweep.at(0, 51), [2051, 2051]);

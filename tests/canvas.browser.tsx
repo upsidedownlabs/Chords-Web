@@ -31,7 +31,8 @@ function check(ok: boolean, label: string) {
     if (!ok) throw new Error(label);
 }
 
-try {
+const nextFrame = () => new Promise(resolve => requestAnimationFrame(resolve));
+async function probe() {
     render(125, true);
     const original = document.querySelector("canvas");
     const line = () => plot.linesData[0] as WebglLine;
@@ -46,13 +47,19 @@ try {
     render(500, false);
     check(document.querySelector("canvas") === original, "context reused");
     check(line().webglNumPoints === 2000 && line().getY(500) === -1, "late lock");
-    check(Number.isNaN(line().getY(50)), "cursor gap");
+    check(Number.isNaN(line().getY(50)) && Number.isNaN(line().getY(69)) &&
+        line().getY(70) === 0.5, "one percent cursor gap");
+    const marker = plot!.surfaces[0];
+    check(marker.visible && Math.abs(marker.xy[0] + 1 - 2 * 49 / 2000) < 0.01, "marker follows locked scale");
     ref.current!.updateData([2050 % 256, 0.25]);
     check(line().getY(50) === 0.25, "next live row");
     pauseRef.current = false;
     render(500, false, 1, 2);
     document.querySelector("main")!.style.width = "432px";
-    window.dispatchEvent(new Event("resize"));
+    // Stand in for Tailwind's w-full; ResizeObserver runs after layout.
+    document.querySelector("canvas")!.style.width = "100%";
+    await nextFrame();
+    await nextFrame();
     check(document.querySelector("canvas")!.width === 432, "canvas resized");
     check(line().getY(50) === 0.5 && line().getY(500) === -1, "paused snapshot on resize");
     const beforeTheme = line();
@@ -71,6 +78,5 @@ try {
     render(1000, false);
     check(line().getY(999) === 0.75 && snapShotRef.current[4], "five windows after timeout");
     document.title = "PASS";
-} catch (error) {
-    document.title = String(error);
 }
+probe().catch(error => { document.title = String(error); });

@@ -7,7 +7,7 @@ import React, {
 } from "react";
 import { useTheme } from "next-themes";
 import { BitSelection } from "./DataPass";
-import { WebglPlot, ColorRGBA, WebglLine } from "webgl-plot";
+import { WebglPlot, ColorRGBA, WebglLine, WebglSquare } from "webgl-plot";
 import { lightThemeColors, darkThemeColors, accelThemeColors } from "./Colors";
 
 import { Sweep, AccelClock, ACCEL_DISPLAY_RANGE_G, type ImuRow } from "./plotTiming";
@@ -26,6 +26,9 @@ interface CanvasProps {
     snapShotRef: React.MutableRefObject<boolean[]>;
     accelEnabled?: boolean; // show the accelerometer panel (NPG Lite Band)
 }
+
+type PlotCanvas = { canvas: HTMLCanvasElement; plot: WebglPlot };
+type SignalPlot = PlotCanvas & { line: WebglLine; marker: WebglSquare };
 
 // Keep the line and its GL buffer attached. Only the draw count and the X
 // transform change on most provisional ticks; grow CPU storage geometrically.
@@ -69,9 +72,8 @@ const Canvas = forwardRef(
         const { resolvedTheme: theme } = useTheme();
         const canvasContainerRef = useRef<HTMLDivElement>(null);
         const accelContainerRef = useRef<HTMLDivElement>(null);
-        const plots = useRef<WebglPlot[]>([]);
-        const accelWglpRef = useRef<WebglPlot | null>(null);
-        const linesRef = useRef<WebglLine[]>([]);
+        const plots = useRef<SignalPlot[]>([]);
+        const accelPlot = useRef<PlotCanvas | null>(null);
         const accelLinesRef = useRef<WebglLine[]>([]);
         const accelClock = useRef(new AccelClock());
         const sweep = useRef<Sweep | null>(null);
@@ -95,12 +97,12 @@ const Canvas = forwardRef(
         }, [accelEnabled]);
 
         const writePoint = (position: number, row?: number[]) => {
-            linesRef.current.forEach((line, i) => line.setY(position, row?.[i] ?? NaN));
+            plots.current.forEach(({ line }, i) => line.setY(position, row?.[i] ?? NaN));
             accelLinesRef.current.forEach((line, i) => line.setY(position, row?.[selectedChannels.length + i] ?? NaN));
         };
 
         const fitLines = (size: number) => {
-            linesRef.current.forEach(line => fitLine(line, size));
+            plots.current.forEach(({ line }) => fitLine(line, size));
             accelLinesRef.current.forEach(line => fitLine(line, size));
         };
 
@@ -125,7 +127,11 @@ const Canvas = forwardRef(
                         (position, row) => {
                             if (live.expanding && position >= points) fitLines(live.points);
                             writePoint(position, row);
-                            if (position + 1 < live.points) writePoint(position + 1);
+                            // Open the full gap on wrap; then advance its far edge.
+                            if (position === 0) {
+                                for (let i = 1; i < live.gapWidth; i++) writePoint(i);
+                            }
+                            if (position + live.gapWidth < live.points) writePoint(position + live.gapWidth);
                         });
                     // If detection stalls indefinitely, bound storage after a live
                     // window plus five snapshots at the highest supported BLE rate.
@@ -145,7 +151,7 @@ const Canvas = forwardRef(
         const createAccelCanvas = () => {
             const container = accelContainerRef.current;
             accelLinesRef.current = [];
-            accelWglpRef.current = null;
+            accelPlot.current = null;
             if (!container) return;
 
             container.querySelectorAll("canvas").forEach((c) => {
@@ -195,7 +201,7 @@ const Canvas = forwardRef(
                 wglp.addLine(line);
                 return line;
             });
-            accelWglpRef.current = wglp;
+            accelPlot.current = { canvas, plot: wglp };
             accelLinesRef.current = lines;
         };
 
@@ -209,8 +215,7 @@ const Canvas = forwardRef(
                 c.getContext("webgl")?.getExtension("WEBGL_lose_context")?.loseContext();
             });
             container.replaceChildren();
-            const newWglPlots: WebglPlot[] = [];
-            const newLines: WebglLine[] = [];
+            const newWglPlots: SignalPlot[] = [];
 
             // Create grid lines
             const canvasWrapper = document.createElement("div");
@@ -252,7 +257,7 @@ const Canvas = forwardRef(
                 canvas.id = `canvas${channelNumber}`;
                 canvas.width = container.clientWidth;
                 canvas.height = container.clientHeight / selectedChannels.length;
-                canvas.className = "w-full h-full block rounded-xl";
+                canvas.className = "absolute inset-0 w-full h-full block rounded-xl";
 
                 const badge = document.createElement("div");
                 badge.className = "absolute text-gray-500 text-sm rounded-full p-2 m-2";
@@ -263,18 +268,18 @@ const Canvas = forwardRef(
                 container.appendChild(canvasWrapper);
 
                 const wglp = new WebglPlot(canvas);
-                newWglPlots.push(wglp);
                 wglp.gScaleY = Zoom;
                 const line = new WebglLine(getLineColor(channelNumber, theme), points);
+                const marker = new WebglSquare(line.color);
                 wglp.gOffsetY = 0;
                 line.offsetY = 0;
                 line.lineSpaceX(0, 1);
 
                 wglp.addLine(line);
-                newLines.push(line);
+                wglp.addSurface(marker);
+                newWglPlots.push({ canvas, plot: wglp, line, marker });
             });
 
-            linesRef.current = newLines;
             plots.current = newWglPlots;
         };
 
@@ -295,24 +300,51 @@ const Canvas = forwardRef(
         };
 
 
+        const drawPlots = useEffectEvent(() => {
+            const head = pauseRef.current || !snapShotRef.current[currentSnapshot - 1] ? sweep.current?.head : undefined;
+            plots.current.forEach(({ canvas, plot, line, marker }) => {
+                plot.gScaleY = Zoom;
+                const y = head === undefined ? NaN : line.getY(head);
+                marker.visible = Number.isFinite(y) && canvas.width > 0 && canvas.height > 0 && Zoom !== 0;
+                if (head !== undefined && marker.visible) {
+                    // A lone sample can't form a line segment at startup or after a gap.
+                    const x = line.getX(head) * line.scaleX + line.offsetX;
+                    const dx = 4 / canvas.width;
+                    const dy = 4 / (canvas.height * Math.abs(Zoom));
+                    marker.setSquare(x - dx, y - dy, x + dx, y + dy);
+                }
+                plot.update();
+            });
+            accelPlot.current?.plot.update();
+        });
+
         const redraw = useEffectEvent((rebuild: boolean) => {
             if (rebuild) {
                 createCanvasElements();
                 createAccelCanvas();
             }
             repaint();
-            plots.current.forEach(plot => {
-                plot.gScaleY = Zoom;
-                plot.update();
-            });
-            accelWglpRef.current?.update();
+            drawPlots();
         });
 
         useLayoutEffect(() => {
-            const rebuild = () => redraw(true);
-            rebuild();
-            window.addEventListener("resize", rebuild);
-            return () => window.removeEventListener("resize", rebuild);
+            redraw(true);
+            const canvases: PlotCanvas[] = [...plots.current];
+            if (accelPlot.current) canvases.push(accelPlot.current);
+            const observer = new ResizeObserver(() => {
+                let resized = false;
+                for (const { canvas, plot } of canvases) {
+                    const { clientWidth: width, clientHeight: height } = canvas;
+                    if (!width || !height || (canvas.width === width && canvas.height === height)) continue;
+                    canvas.width = width;
+                    canvas.height = height;
+                    plot.viewport(0, 0, width, height);
+                    resized = true;
+                }
+                if (resized) drawPlots();
+            });
+            canvases.forEach(({ canvas }) => observer.observe(canvas));
+            return () => observer.disconnect();
         }, [theme, timeBase, channelKey, accelEnabled]);
 
         useLayoutEffect(() => {
@@ -326,8 +358,7 @@ const Canvas = forwardRef(
                 return;
             }
             const animate = () => {
-                plots.current.forEach(plot => plot.update());
-                accelWglpRef.current?.update();
+                drawPlots();
                 frame = requestAnimationFrame(animate);
             };
             let frame = requestAnimationFrame(animate);

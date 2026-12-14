@@ -179,6 +179,17 @@ export class Sweep {
     private ready: boolean[];
     private pending: boolean;
 
+    get head() {
+        if (this.active.length) return this.active.length - 1;
+        return this.history.length ? this.size - 1 : undefined;
+    }
+
+    // Leave about 1% of the previous trace blank ahead of the cursor.
+    // Never erase the beginning of this sweep before the actual wrap.
+    get gapWidth() {
+        return Math.min(this.size - 1, Math.ceil(this.size / 100));
+    }
+
     get expanding() {
         return this.pending;
     }
@@ -241,7 +252,8 @@ export class Sweep {
 
     at(snapshot: number, position: number) {
         if (snapshot) return this.history[snapshot - 1]?.[position];
-        if (position > 0 && position === this.active.length) return undefined;
+        if (this.active.length && position >= this.active.length &&
+            position < this.active.length + this.gapWidth) return undefined;
         return this.active[position] ?? this.history[0]?.[position];
     }
 }
