@@ -343,11 +343,8 @@ const ECG = forwardRef(
         const viewRef = useRef<Snapshot | null>(null); // null = the live (frozen) screen
         const frozenRef = useRef<FrozenLines | null>(null); // screen at the moment of pausing
 
-        // Build the WebGL plot exactly like the Chords visualizer, and reset
-        // detection whenever channel, sampling rate, time base or theme change.
-        // The plot canvas is keyed on the same values, so this always gets a
-        // fresh canvas / WebGL context.
-        const plotKey = `${selectedChannel}-${fs}-${timeBase}-${theme}`;
+        // Appearance changes must not restart detection or discard the paused view.
+        const plotKey = `${selectedChannel}-${fs}-${timeBase}`;
         useEffect(() => {
             const plotCanvas = plotCanvasRef.current;
             const container = containerRef.current;
@@ -366,7 +363,7 @@ const ECG = forwardRef(
             const wglp = new WebglPlot(plotCanvas);
             wglp.gScaleY = zoomRef.current;
             wglp.gOffsetY = 0;
-            const line = new WebglLine(getLineColor(selectedChannel, theme), N);
+            const line = new WebglLine(getLineColor(selectedChannel, undefined), N);
             line.offsetY = 0;
             line.lineSpaceX(-1, 2 / N);
             wglp.addLine(line);
@@ -378,7 +375,11 @@ const ECG = forwardRef(
                 lineRef.current = null;
                 wglp.removeAllLines();
             };
-        }, [plotKey, selectedChannel, fs, timeBase, theme, snapShotRef]);
+        }, [plotKey, selectedChannel, fs, timeBase, snapShotRef]);
+
+        useEffect(() => {
+            if (lineRef.current) lineRef.current.color = getLineColor(selectedChannel, theme);
+        }, [theme, selectedChannel, plotKey]);
 
         // Paused: snapshot 0 is the screen as it was when pausing; 1+ steps
         // back through completed sweeps. Back to 0 (or resuming, which resets
@@ -466,7 +467,7 @@ const ECG = forwardRef(
                     s.n++;
                 },
             }),
-            [pauseRef, selectedChannel, fs, snapShotRef]
+            [pauseRef, selectedChannel, snapShotRef]
         );
 
         // Render loop: WebGL trace + peak markers on a transparent overlay that

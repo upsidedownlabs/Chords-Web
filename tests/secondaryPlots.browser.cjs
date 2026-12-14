@@ -1,0 +1,85 @@
+// Optional integration test: install playwright-core separately, set NODE_PATH
+// to its node_modules and CHROME_BIN to a local Chrome executable.
+const { chromium } = require('playwright-core');
+const { buildSync } = require('esbuild');
+const assert = require('node:assert/strict');
+
+const bundle = buildSync({ bundle: true, write: false, stdin: {
+    resolveDir: process.cwd(), loader: 'jsx', contents: `
+    import React from 'react';
+    import { createRoot } from 'react-dom/client';
+    import { flushSync } from 'react-dom';
+    import { ThemeProvider, useTheme } from 'next-themes';
+    import { WebglPlot } from 'webgl-plot';
+    import FFT from './src/components/FFT';
+    import ECG from './src/components/ECG';
+    import RepForge from './src/components/RepForge';
+    const plots = { FFT, ECG, RepForge };
+    const ref = React.createRef(), pauseRef = {current:true}, snapShotRef = {current:[]};
+    const root = createRoot(document.querySelector('div'));
+    const update = WebglPlot.prototype.update;
+    WebglPlot.prototype.update = function () {
+        window.lines = this.linesData;
+        window.drawWidth = this.webgl.canvas.width;
+        return update.call(this);
+    };
+    function Plot({name, snapshot, rate}) {
+        window.changeTheme = useTheme().setTheme;
+        const Component = plots[name];
+        return <Component ref={ref} currentSamplingRate={rate} timeBase={1} Zoom={1}
+            selectedChannels={[1]} selectedChannel={1} currentSnapshot={snapshot}
+            pauseRef={pauseRef} snapShotRef={snapShotRef}/>;
+    }
+    window.render = (name, snapshot=0, rate=125) => flushSync(() => root.render(
+        <ThemeProvider defaultTheme="light"><Plot {...{name,snapshot,rate}} /></ThemeProvider>));
+    window.feed = (start, count) => {
+        pauseRef.current = true;
+        for(let i=start; i<start+count; i++) ref.current.updateData([i%256, i+1]);
+    };
+    window.pause = () => pauseRef.current = false;
+    window.inspect = () => [snapShotRef.current.filter(Boolean).length,
+        ...[0,9,10,50].map(i=>lines[0].getY(i)), lines[1]?.getY(0)];
+    window.frames = () => new Promise(resolve => requestAnimationFrame(()=>requestAnimationFrame(()=>resolve())));
+    `,
+}}).outputFiles[0].text;
+
+(async () => {
+    const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN, args:['--enable-unsafe-swiftshader'] });
+    try {
+        for (const name of ['FFT','RepForge','ECG']) {
+            const page = await browser.newPage();
+            page.on('pageerror', err => { console.error(err); process.exitCode = 1; });
+            await page.route('http://localhost/**', route => route.fulfill({contentType:'text/html',body:'<style>div,main{height:200px}</style><div></div>'}));
+            await page.goto('http://localhost/');
+            await page.addScriptTag({content:bundle});
+            const result = await page.evaluate(async name => {
+                render(name); await frames();
+                feed(0,260); await frames();
+                const live = inspect();
+                pause(); render(name,2); await frames();
+                const rewind = inspect();
+                document.body.style.width='600px'; window.dispatchEvent(new Event('resize')); await frames();
+                const resized = inspect(), width = drawWidth;
+                changeTheme('dark'); await frames(); await frames();
+                const themed = inspect();
+                render(name); await frames();
+                const restored = inspect();
+                feed(260,1); await frames();
+                const resumed = inspect();
+                return {width,live,rewind,resized,themed,restored,resumed};
+            }, name);
+            console.log(name, result);
+            try {
+                assert.deepEqual(result.live.slice(0,5), [2,251,260,NaN,176]);
+                assert.deepEqual(result.rewind.slice(0,5), [2,1,10,11,51]);
+                assert.deepEqual(result.resized, result.rewind);
+                assert.equal(result.width, name==='RepForge' ? 567 : 600);
+                assert.deepEqual(result.themed, result.rewind);
+                assert.deepEqual(result.restored, result.live);
+                assert.deepEqual(result.resumed.slice(0,5), [2,251,260,261,176]);
+                if(name==='RepForge') assert.equal(result.rewind[5], 1/16);
+            } catch (err) { console.error(err.message); process.exitCode = 1; }
+            await page.close();
+        }
+    } finally { await browser.close(); }
+})();

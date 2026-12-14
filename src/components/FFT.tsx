@@ -212,15 +212,23 @@ const FFT = forwardRef(
         const safeBufferSize = Math.max(1, Math.floor(rawBufferSize) || 1);
         const filter = new SmoothingFilter(safeBufferSize, 1);
 
-        // Reset the pause/snapshot buffers whenever the analyzed channel changes,
-        // since previously buffered data no longer corresponds to the new channel.
+        const frozenRef = useRef<{ lines: FrozenLines; fft: number[][] } | null>(null);
+        const fftDataRef = useRef(fftData);
         useEffect(() => {
-            rawBufferRef.current = Array.from({ length: NUM_SNAPSHOT_BUFFERS }, () => []);
-            fftSnapshotBufferRef.current = Array.from({ length: NUM_SNAPSHOT_BUFFERS }, () => []);
-            activeBufferIndexRef.current = 0;
-            dataIndicesRef.current = [];
-            snapShotRef.current = Array(NUM_SNAPSHOT_BUFFERS).fill(false);
-        }, [selectedChannel]);
+            fftDataRef.current = fftData;
+        }, [fftData]);
+
+        const restoreFrozen = useCallback(() => {
+            const frozen = frozenRef.current;
+            if (!frozen) return;
+            restoreLines(linesRef.current, frozen.lines);
+            setFftData(frozen.fft);
+            const wglp = wglPlotsref.current[0];
+            if (wglp) {
+                wglp.gScaleY = Zoom;
+                wglp.update();
+            }
+        }, [Zoom]);
 
         // Buffers the raw sample into the currently active snapshot slot, flipping
         // to the next slot once it's full (mirrors the Canvas component's approach).
@@ -251,7 +259,10 @@ const FFT = forwardRef(
                     // While paused, ignore incoming live data entirely; the display
                     // is instead driven by whichever buffered snapshot is selected.
                     if (!pauseRef.current) return;
-
+                    if (frozenRef.current) {
+                        restoreFrozen();
+                        frozenRef.current = null;
+                    }
                     for (let i = 0; i < 1; i++) {
                         const sensorValue = data[selectedChannel];
                         fftBufferRef.current[i].push(sensorValue);
@@ -290,7 +301,7 @@ const FFT = forwardRef(
                     }
                 },
             }),
-            [Zoom, timeBase, canvasCount, fftSize, currentSamplingRate, selectedChannel, processBufferedData, pauseRef]
+            [Zoom, timeBase, canvasCount, fftSize, currentSamplingRate, selectedChannel, processBufferedData, pauseRef, restoreFrozen]
         );
 
         class FFT {
@@ -353,68 +364,6 @@ const FFT = forwardRef(
             }
         }
         const fftProcessor = new FFT(fftSize);
-        const createCanvasElement = () => {
-            const container = canvasContainerRef.current;
-            if (!container) return;
-
-            // Clear existing child elements
-            while (container.firstChild) {
-                const firstChild = container.firstChild;
-                if (firstChild instanceof HTMLCanvasElement) {
-                    const gl = firstChild.getContext("webgl");
-                    if (gl) {
-                        const loseContext = gl.getExtension("WEBGL_lose_context");
-                        if (loseContext) {
-                            loseContext.loseContext();
-                        }
-                    }
-                }
-                container.removeChild(firstChild);
-            }
-
-            const newWglPlots: WebglPlot[] = [];
-
-            linesRef.current = [];
-
-            // Create a single canvas element
-            const canvas = document.createElement("canvas");
-            canvas.id = `canvas${1}`;
-            canvas.width = container.clientWidth;
-            canvas.height = container.clientHeight;
-            canvas.className = "w-full h-full block rounded-xl";
-
-            const badge = document.createElement("div");
-            badge.className = "absolute text-gray-500 text-sm rounded-full p-2 m-2";
-
-            container.appendChild(badge);
-            container.appendChild(canvas);
-
-            try {
-                const wglp = new WebglPlot(canvas);
-                wglp.gScaleY = Zoom;
-                const lineColor = theme === "dark" ? new ColorRGBA(1, 2, 2, 1) : new ColorRGBA(0, 0, 0, 1); // Adjust colors as needed
-
-                const line = new WebglLine(lineColor, dataPointCountRef.current);
-                line.offsetY = 0;
-                line.lineSpaceX(-1, 2 / dataPointCountRef.current);
-                wglp.addLine(line);
-                newWglPlots.push(wglp);
-                linesRef.current = [line];
-                wglPlotsref.current = [wglp];
-            } catch (error) {
-                console.warn("Error creating WebglPlot:", error);
-            }
-        };
-
-        useEffect(() => {
-            const handleResize = () => {
-                createCanvasElement();
-            };
-            window.addEventListener("resize", handleResize);
-            return () => {
-                window.removeEventListener("resize", handleResize);
-            };
-        }, [createCanvasElement]);
 
         const updatePlot = useCallback((data: number, Zoom: number) => {
             if (!wglPlotsref.current[0] || !linesRef.current[0]) {
@@ -445,20 +394,48 @@ const FFT = forwardRef(
             activeBufferIndexRef.current = 0;
             dataIndicesRef.current = [];
             snapShotRef.current = Array(NUM_SNAPSHOT_BUFFERS).fill(false);
-        }, [timeBase, currentSamplingRate]);
-
-        // Redraws the selected snapshot; set once updateSnapshot exists (below).
-        const redrawPausedRef = useRef<() => void>(() => { });
+            frozenRef.current = null;
+            const container = canvasContainerRef.current;
+            if (!container) return;
+            const canvas = document.createElement("canvas");
+            canvas.id = "canvas1";
+            canvas.className = "w-full h-full block rounded-xl";
+            container.appendChild(canvas);
+            try {
+                const plot = new WebglPlot(canvas);
+                const line = new WebglLine(new ColorRGBA(0, 0, 0, 1), dataPointCountRef.current);
+                line.lineSpaceX(-1, 2 / line.numPoints);
+                plot.addLine(line);
+                linesRef.current = [line];
+                wglPlotsref.current = [plot];
+                const observer = new ResizeObserver(() => {
+                    canvas.width = container.clientWidth;
+                    canvas.height = container.clientHeight;
+                    plot.viewport(0, 0, canvas.width, canvas.height);
+                    plot.update();
+                });
+                observer.observe(container);
+                return () => {
+                    observer.disconnect();
+                    linesRef.current = [];
+                    wglPlotsref.current = [];
+                    canvas.getContext("webgl")?.getExtension("WEBGL_lose_context")?.loseContext();
+                    canvas.remove();
+                };
+            } catch (error) {
+                canvas.remove();
+                console.warn("Error creating WebglPlot:", error);
+            }
+        }, [timeBase, currentSamplingRate, selectedChannel, snapShotRef]);
 
         useEffect(() => {
-            // Rebuilt plot restarts its sweep from the left (same as the
-            // Chords visualizer on a theme / channel change).
-            sweepPositions.current[0] = 0;
-            createCanvasElement();
-            // The new line is empty; while paused nothing refills it, so
-            // redraw the snapshot being viewed (e.g. after a theme change).
-            if (!pauseRef.current) redrawPausedRef.current();
-        }, [theme, timeBase, currentSamplingRate, selectedChannel]);
+            const line = linesRef.current[0];
+            const plot = wglPlotsref.current[0];
+            if (!line || !plot) return;
+            line.color = theme === "dark" ? new ColorRGBA(1, 1, 1, 1) : new ColorRGBA(0, 0, 0, 1);
+            plot.gScaleY = Zoom;
+            plot.update();
+        }, [theme, Zoom, timeBase, currentSamplingRate, selectedChannel]);
 
         // Renders whichever buffered snapshot is selected while paused, replaying
         // both the raw waveform and its matching FFT magnitudes (mirrors Canvas).
@@ -493,56 +470,27 @@ const FFT = forwardRef(
             wglPlotsref.current[0]?.update();
         }, []);
 
-        // Screen at the moment of pausing: waveform line + spectrum.
-        const frozenRef = useRef<{ lines: FrozenLines; fft: number[][] } | null>(null);
-        const fftDataRef = useRef(fftData);
         useEffect(() => {
-            fftDataRef.current = fftData;
-        }, [fftData]);
-
-        const restoreFrozen = useCallback(() => {
-            const frozen = frozenRef.current;
-            if (!frozen) return;
-            restoreLines(linesRef.current, frozen.lines);
-            setFftData(frozen.fft);
-            const wglp = wglPlotsref.current[0];
-            if (wglp) {
-                wglp.gScaleY = Zoom;
-                wglp.update();
-            }
-        }, [Zoom]);
-
-        // Snapshot 0 is the frozen screen; 1+ step back through complete windows.
-        const drawPaused = useCallback((snapshot: number) => {
-            if (!frozenRef.current) {
-                frozenRef.current = { lines: captureLines(linesRef.current), fft: fftDataRef.current };
-            }
-            if (snapshot === 0) restoreFrozen();
-            else updateSnapshot(snapshot - 1);
-        }, [restoreFrozen, updateSnapshot]);
-
-        useEffect(() => {
-            redrawPausedRef.current = () => drawPaused(currentSnapshot);
-        }, [drawPaused, currentSnapshot]);
-
-        const animate = useCallback(() => {
-            if (!pauseRef.current) {
-                drawPaused(currentSnapshot);
+            if (pauseRef.current || currentSnapshot === 0) {
+                restoreFrozen();
+                frozenRef.current = null;
             } else {
-                // Resumed: put the paused screen back so the sweep continues
-                // from where it stopped.
-                if (frozenRef.current) {
-                    restoreFrozen();
-                    frozenRef.current = null;
+                if (!frozenRef.current) {
+                    frozenRef.current = { lines: captureLines(linesRef.current), fft: fftDataRef.current };
                 }
-                wglPlotsref.current[0]?.update();
-                requestAnimationFrame(animate);
+                updateSnapshot(currentSnapshot - 1);
             }
-        }, [wglPlotsref, Zoom, pauseRef.current, currentSnapshot, drawPaused, restoreFrozen]);
+        }, [pauseRef, currentSnapshot, updateSnapshot, restoreFrozen]);
 
         useEffect(() => {
-            requestAnimationFrame(animate);
-        }, [animate]);
+            let frame: number;
+            const animate = () => {
+                if (pauseRef.current) wglPlotsref.current[0]?.update();
+                frame = requestAnimationFrame(animate);
+            };
+            frame = requestAnimationFrame(animate);
+            return () => cancelAnimationFrame(frame);
+        }, [pauseRef]);
 
         const plotData = useCallback(() => {
             const canvas = canvasRef.current;
@@ -724,6 +672,4 @@ const FFT = forwardRef(
 
 FFT.displayName = "FFT";
 export default FFT;
-
-
 
