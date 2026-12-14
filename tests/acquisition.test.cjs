@@ -100,3 +100,23 @@ test('old throughput cache is ignored; missing alternate notifications never see
     assert.equal(cached.ui.samplingrateref.current, 0);
     await cached.ui.disconnect();
 });
+test('serial watchdog follows a sustained change but not a later 50% loss', async () => {
+    const { ui, clock, rates, rows } = mount();
+    ui.samplingrateref.current = 250;
+    ui.detectedBitsRef.current = 12;
+    ui.maxCanvasElementCountRef.current = 1;
+    ui.isDeviceConnectedRef.current = true;
+    let counter = 0;
+    ui.readerRef.current = { read() {
+        if (clock.time >= 16000) return { done: true };
+        const gap = clock.time >= 8000;
+        clock.time += gap ? 40 : 20;
+        if (gap) counter += 10;
+        const value = [];
+        for (let i = 0; i < 10; i++) value.push(0xc7, 0x7c, counter++ % 256, 0, 123, 1);
+        return { value };
+    } };
+    await ui.readData();
+    assert.equal(rows.length, 6000);
+    assert.deepEqual(rates, [500]);
+});

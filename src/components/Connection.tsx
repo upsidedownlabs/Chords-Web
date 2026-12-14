@@ -1596,18 +1596,17 @@ const Connection: React.FC<ConnectionProps> = ({
         const SYNC_BYTE1 = 0xc7; // First synchronization byte to identify the start of a packet
         const SYNC_BYTE2 = 0x7c; // Second synchronization byte
         const END_BYTE = 0x01; // End byte to signify the end of a packet
-        const notchFilters = Array.from({ length: maxCanvasElementCountRef.current }, () => new Notch());
-        const EXGFilters = Array.from({ length: maxCanvasElementCountRef.current }, () => new EXGFilter());
-        const pointoneFilter = Array.from({ length: maxCanvasElementCountRef.current }, () => new HighPassFilter());
-        notchFilters.forEach((filter) => {
-            filter.setbits(samplingrateref.current); // Set the bits value for all instances
+        // WHORU identifies the frame format. Treat the profile rate as the
+        // initial setting, not permanent proof of the firmware's clock.
+        const monitor = samplingrateref.current ? createSignalMonitor(samplingrateref.current) : null;
+        const filtersAt = (rate: number) => Array.from({ length: NUM_CHANNELS }, () => {
+            const notch = new Notch(), exg = new EXGFilter(), high = new HighPassFilter();
+            notch.setbits(rate);
+            high.setSamplingRate(rate);
+            exg.setbits(detectedBitsRef.current.toString(), rate);
+            return { notch, exg, high };
         });
-        pointoneFilter.forEach((filter) => {
-            filter.setSamplingRate(samplingrateref.current); // Set the bits value for all instances
-        });
-        EXGFilters.forEach((filter) => {
-            filter.setbits(detectedBitsRef.current.toString(), samplingrateref.current); // Set the bits value for all instances
-        });
+        let filters = monitor ? filtersAt(samplingrateref.current) : [];
         try {
             while (isDeviceConnectedRef.current) {
                 const streamData = await readerRef.current?.read(); // Read data from the device
@@ -1617,6 +1616,7 @@ const Connection: React.FC<ConnectionProps> = ({
                     break; // Exit the loop if the stream is done
                 }
                 if (!streamData) break;
+                const now = performance.now();
                 // A Web Serial read can end anywhere, even between the two sync bytes.
                 // Only discard a candidate after its header or terminator fails.
                 for (const byte of streamData.value) buffer.push(byte);
@@ -1628,13 +1628,19 @@ const Connection: React.FC<ConnectionProps> = ({
                         continue;
                     }
                     const counter = buffer[offset + 2];
+                    monitor?.sample(counter);
                     const row = [counter];
                     for (let channel = 0; channel < NUM_CHANNELS; channel++) {
                         const pos = offset + HEADER_LENGTH + channel * 2;
                         const value = (buffer[pos] << 8) | buffer[pos + 1];
-                        const high = pointoneFilter[channel].process(value, appliedHPFiltersRef.current[channel] || 0);
-                        const exg = EXGFilters[channel].process(high, appliedEXGFiltersRef.current[channel]);
-                        row.push(notchFilters[channel].process(exg, appliedFiltersRef.current[channel]));
+                        const filter = filters[channel];
+                        if (!filter) {
+                            row.push(value);
+                            continue;
+                        }
+                        const high = filter.high.process(value, appliedHPFiltersRef.current[channel] || 0);
+                        const exg = filter.exg.process(high, appliedEXGFiltersRef.current[channel]);
+                        row.push(filter.notch.process(exg, appliedFiltersRef.current[channel]));
                     }
                     deliverSignal(row);
                     if (previous !== null && counter !== (previous + 1) % 256) {
@@ -1645,6 +1651,12 @@ const Connection: React.FC<ConnectionProps> = ({
                 }
                 // Compact once per read, retaining at most one partial frame.
                 if (offset) buffer.splice(0, offset);
+                const rate = monitor?.finish(now);
+                if (rate && isDeviceConnectedRef.current) {
+                    filters = filtersAt(rate);
+                    samplingrateref.current = rate;
+                    setCurrentSamplingRate(rate);
+                }
             }
         } catch (error) {
             console.warn("Error reading from device:", error); // Handle any errors that occur during the read process
