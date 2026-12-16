@@ -53,7 +53,7 @@ jobs:
           fi
       # Build the revision selected by the triggering event.
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Use Yarn when yarn.lock exists; otherwise use npm ci and the local Next.js binary.
       - name: Detect package manager
         id: detect-package-manager
@@ -74,17 +74,17 @@ jobs:
           fi
       # Cache package downloads separately from the Next.js build cache.
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "20"
+          node-version: "26"
           cache: ${{ steps.detect-package-manager.outputs.manager }}
       # Read the Pages configuration. Next.js sets the asset paths itself.
       - name: Setup Pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
 
       # Reuse compiled Next.js output to speed up incremental builds.
       - name: Restore cache
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             .next/cache
@@ -94,12 +94,12 @@ jobs:
       # Install application dependencies with the package manager selected above.
       - name: Install dependencies
         run: ${{ steps.detect-package-manager.outputs.manager }} ${{ steps.detect-package-manager.outputs.command }}
-      # Install the runner used by the manifest generation step.
-      - name: Install ts-node 
-        run: npm install -g ts-node
+      # Block the Pages export if signal, recording or connection tests fail.
+      - name: Run regression tests
+        run: ${{ steps.detect-package-manager.outputs.manager }} test
       # Generate the start URL and icon paths for this site before Next.js copies public/.
       - name: Run manifest generation script
-        run: ts-node scripts/generateManifest.mjs
+        run: ${{ steps.detect-package-manager.outputs.manager }} run generate-manifest
       # The static export includes Google Analytics only when a measurement ID is set.
       - name: Build with Next.js
         run: ${{ steps.detect-package-manager.outputs.runner }} next build
@@ -107,7 +107,7 @@ jobs:
           NEXT_PUBLIC_GA_ID: ${{ secrets.NEXT_PUBLIC_GA_ID }}
       # Package out/ so deployment uses the exact files produced by this build.
       - name: Upload artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: ./out
 
@@ -131,4 +131,4 @@ jobs:
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

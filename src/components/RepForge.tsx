@@ -1,5 +1,6 @@
 'use client';
-import { captureLines, restoreLines, type FrozenLines } from "./frozenPlot";
+import { SecondaryCounter } from "./secondaryCounter";
+import { captureLines, restoreLines, plotRate, type FrozenLines } from "./frozenPlot";
 import React, {
     useEffect,
     useRef,
@@ -83,11 +84,6 @@ class EnvelopeFilter {
     }
 }
 
-// Default number of points per line (2s @ 500Hz) used until the real
-// sampling rate / timeBase are known. Kept short rather than a long sweep
-// window so the trace fills the full available width quickly instead of
-// leaving a visible blank gap after connecting or changing channels.
-const DEFAULT_NUM_POINTS = 1000;
 const DEFAULT_TIME_BASE_SECONDS = 2;
 
 const NUM_SNAPSHOT_BUFFERS = 6;
@@ -98,22 +94,29 @@ export const MAX_REPFORGE_CHANNELS = 6;
 
 const RepForge = forwardRef(
     (
-        { pauseRef, snapShotRef, currentSnapshot, selectedChannels, currentSamplingRate, timeBase = DEFAULT_TIME_BASE_SECONDS, Zoom }: RepForgeProps,
+        { pauseRef, snapShotRef, currentSnapshot, selectedChannels: channels, currentSamplingRate, timeBase = DEFAULT_TIME_BASE_SECONDS, Zoom }: RepForgeProps,
         ref
     ) => {
         // Use resolvedTheme, not theme: see the comment in Canvas.tsx.
         const { resolvedTheme: theme } = useTheme();
+        // Compare ordered channel IDs, not the parent array's identity.
+        const channelKey = channels.join(',');
+        const selectedChannels = React.useMemo(() => channelKey ? channelKey.split(',').map(Number) : [], [channelKey]);
+        const rate = plotRate(currentSamplingRate);
+        const previousRate = useRef(rate);
+        const envelopeSize = Math.max(1, Math.round(rate * 0.128)); // 64 samples at 500 Hz
+        const frozenRef = useRef<{ lines: FrozenLines; bands: number[] } | null>(null);
         const canvasContainerRef = useRef<HTMLDivElement>(null);
         // Window size in samples, kept in sync with timeBase/currentSamplingRate
         // (see the reset effect below) so the Time-Base control in the toolbar
         // actually changes how much data Rep-Forge shows, same as Chords Visualizer.
-        const dataPointCountRef = useRef<number>(DEFAULT_NUM_POINTS);
+        const dataPointCountRef = useRef<number>(rate * timeBase);
         const sweepPositions = useRef<number[]>([]);
         const wglpRefs = useRef<WebglPlot[]>([]);
         const linesRefs = useRef<WebglLine[][]>([]); // [channelIndex] -> [rawLine, envelopeLine]
         const envelopeFilters = useRef<EnvelopeFilter[]>([]);
         const selectedChannelsRef = useRef<number[]>(selectedChannels);
-        const previousCounterRef = useRef<number | null>(null);
+        const counter = useRef(new SecondaryCounter());
         // Latest Zoom value for use inside callbacks that shouldn't be
         // recreated (and shouldn't trigger a full rebuild) on every zoom tick —
         // the effect below keeps existing plots' gScaleY in sync separately.
@@ -158,7 +161,10 @@ const RepForge = forwardRef(
             // channel number, not array index) instead of wiping everything —
             // an unrelated channel's envelope/band-power shouldn't jump or
             // reset just because another channel was toggled.
-            const prevChannels = selectedChannelsRef.current;
+            const prevChannels = previousRate.current === rate ? selectedChannelsRef.current : [];
+            previousRate.current = rate;
+            if (!prevChannels.length) counter.current = new SecondaryCounter();
+            frozenRef.current = null;
             const prevEnvelopeFilters = envelopeFilters.current;
             const prevPowerBuffer = powerBuffer.current;
             const prevBandData = prevBandPowerData.current;
@@ -169,7 +175,7 @@ const RepForge = forwardRef(
                     return prevIndex !== -1 && arr[prevIndex] !== undefined ? arr[prevIndex] : fallback();
                 });
 
-            envelopeFilters.current = remapByChannel(prevEnvelopeFilters, () => new EnvelopeFilter(64));
+            envelopeFilters.current = remapByChannel(prevEnvelopeFilters, () => new EnvelopeFilter(envelopeSize));
             powerBuffer.current = remapByChannel(prevPowerBuffer, () => []);
             // Every trace restarts from the left on a channel change, same as
             // the Chords visualizer (reconcileChannels clears the kept lines).
@@ -183,9 +189,7 @@ const RepForge = forwardRef(
             // Keep the window size in sync with the Time-Base control (same
             // as Chords Visualizer) — falls back to the default until the
             // device's real sampling rate is known.
-            dataPointCountRef.current = currentSamplingRate > 0
-                ? Math.round(currentSamplingRate * timeBase)
-                : DEFAULT_NUM_POINTS;
+            dataPointCountRef.current = Math.max(1, Math.round(rate * timeBase));
 
             // Changing which channels are selected, or the window size
             // (timeBase / sampling rate), invalidates every buffered
@@ -198,7 +202,7 @@ const RepForge = forwardRef(
             activeBufferIndexRef.current = 0;
             dataIndicesRef.current = [];
             snapShotRef.current = Array(NUM_SNAPSHOT_BUFFERS).fill(false);
-        }, [selectedChannels, timeBase, currentSamplingRate, snapShotRef]);
+        }, [selectedChannels, envelopeSize, timeBase, rate, snapShotRef]);
 
         // Builds one channel's canvas/plot/lines. Used both for a full
         // rebuild and to add a single newly-selected channel.
@@ -236,12 +240,7 @@ const RepForge = forwardRef(
             return { wrapper: canvasWrapper, canvas, wglp, lines: [line1, line2] };
         }, []);
 
-        // Full teardown + rebuild of the grid and every channel's canvas.
-        // Only needed when the theme (grid colors) or the window size
-        // (timeBase / sampling rate, which changes how many points each line
-        // needs) changes — NOT on every channel toggle, which is handled
-        // incrementally by reconcileChannels below to avoid the flash/jitter
-        // a full WebGL context teardown causes on every trace.
+        // Rebuild only for new sample geometry. Grid colors use CSS variables.
         const rebuildAll = useCallback(() => {
             const container = canvasContainerRef.current;
             if (!container) return;
@@ -255,12 +254,7 @@ const RepForge = forwardRef(
 
             const gridWrapper = document.createElement("div");
             gridWrapper.className = "absolute inset-0";
-            const opacityDarkMajor = "0.2";
-            const opacityDarkMinor = "0.05";
-            const opacityLightMajor = "0.4";
-            const opacityLightMinor = "0.1";
-            const distanceminor = 500 * 0.04;
-            const numGridLines = (500 * 4) / distanceminor;
+            const numGridLines = timeBase / 0.04;
 
             for (let j = 1; j < numGridLines; j++) {
                 const gridLineX = document.createElement("div");
@@ -268,7 +262,7 @@ const RepForge = forwardRef(
                 gridLineX.style.width = "1px";
                 gridLineX.style.height = "100%";
                 gridLineX.style.left = `${((j / numGridLines) * 100).toFixed(3)}%`;
-                gridLineX.style.opacity = j % 5 === 0 ? (theme === "dark" ? opacityDarkMajor : opacityLightMajor) : (theme === "dark" ? opacityDarkMinor : opacityLightMinor);
+                gridLineX.style.opacity = j % 5 === 0 ? "var(--grid-major)" : "var(--grid-minor)";
                 gridWrapper.appendChild(gridLineX);
             }
 
@@ -279,7 +273,7 @@ const RepForge = forwardRef(
                 gridLineY.style.height = "1px";
                 gridLineY.style.width = "100%";
                 gridLineY.style.top = `${((j / horizontalline) * 100).toFixed(3)}%`;
-                gridLineY.style.opacity = j % 5 === 0 ? (theme === "dark" ? opacityDarkMajor : opacityLightMajor) : (theme === "dark" ? opacityDarkMinor : opacityLightMinor);
+                gridLineY.style.opacity = j % 5 === 0 ? "var(--grid-major)" : "var(--grid-minor)";
                 gridWrapper.appendChild(gridLineY);
             }
             container.appendChild(gridWrapper);
@@ -298,23 +292,11 @@ const RepForge = forwardRef(
 
             prevSelectedChannelsRef.current = channels;
             sweepPositions.current = channels.map(() => 0);
-        }, [theme, buildChannelEntry]);
-
-        // Redraws the selected snapshot; set once updateSnapshot exists (below).
-        const redrawPausedRef = useRef<() => void>(() => { });
+        }, [timeBase, buildChannelEntry]);
 
         useEffect(() => {
             rebuildAll();
-            // timeBase/currentSamplingRate aren't read directly in rebuildAll,
-            // but they change dataPointCountRef.current (via the reset effect
-            // above, which runs first) — a full rebuild is required whenever
-            // that changes since WebglLine's point count can't be resized in
-            // place.
-
-            // The rebuilt lines are empty; while paused nothing refills them,
-            // so redraw the snapshot being viewed (e.g. after a theme change).
-            if (!pauseRef.current) redrawPausedRef.current();
-        }, [rebuildAll, timeBase, currentSamplingRate]);
+        }, [rebuildAll, rate]);
 
         // Resizes existing canvases in place (canvas width/height + GL
         // viewport) without touching their WebGL context or line data.
@@ -325,12 +307,13 @@ const RepForge = forwardRef(
             const channelCount = entries.size;
             if (channelCount === 0) return;
             const newWidth = container.clientWidth;
-            const newHeight = container.clientHeight / channelCount;
+            const newHeight = Math.floor(container.clientHeight / channelCount);
             entries.forEach((entry) => {
                 if (entry.canvas.width !== newWidth || entry.canvas.height !== newHeight) {
                     entry.canvas.width = newWidth;
                     entry.canvas.height = newHeight;
                     entry.wglp.viewport(0, 0, newWidth, newHeight);
+                    entry.wglp.update();
                 }
             });
         }, []);
@@ -343,7 +326,8 @@ const RepForge = forwardRef(
             if (!container) return;
 
             const prevChannels = prevSelectedChannelsRef.current;
-            const nextChannels = selectedChannels;
+            const nextChannels = selectedChannelsRef.current;
+            if (prevChannels === nextChannels) return;
             const nextSet = new Set(nextChannels);
             const entries = channelEntriesRef.current;
 
@@ -387,11 +371,11 @@ const RepForge = forwardRef(
 
             resizeCanvases();
             prevSelectedChannelsRef.current = nextChannels;
-        }, [selectedChannels, buildChannelEntry, resizeCanvases]);
+        }, [buildChannelEntry, resizeCanvases]);
 
         useEffect(() => {
             reconcileChannels();
-        }, [reconcileChannels]);
+        }, [reconcileChannels, selectedChannels]);
 
         useEffect(() => {
             const container = canvasContainerRef.current;
@@ -405,7 +389,8 @@ const RepForge = forwardRef(
 
         useEffect(() => {
             wglpRefs.current.forEach((wglp) => {
-                if (wglp) wglp.gScaleY = Zoom;
+                wglp.gScaleY = Zoom;
+                wglp.update();
             });
         }, [Zoom]);
 
@@ -457,12 +442,6 @@ const RepForge = forwardRef(
         }, [Zoom]);
 
         // Screen at the moment of pausing: raw + envelope lines and bar values.
-        const frozenRef = useRef<{ lines: FrozenLines; bands: number[] } | null>(null);
-        const bandPowerDataRef = useRef(bandPowerData);
-        useEffect(() => {
-            bandPowerDataRef.current = bandPowerData;
-        }, [bandPowerData]);
-
         const restoreFrozen = useCallback(() => {
             const frozen = frozenRef.current;
             if (!frozen) return;
@@ -480,7 +459,7 @@ const RepForge = forwardRef(
             if (!frozenRef.current) {
                 frozenRef.current = {
                     lines: captureLines(linesRefs.current.flat()),
-                    bands: bandPowerDataRef.current,
+                    bands: prevBandPowerData.current,
                 };
             }
             if (snapshot === 0) restoreFrozen();
@@ -488,35 +467,20 @@ const RepForge = forwardRef(
         }, [restoreFrozen, updateSnapshot]);
 
         useEffect(() => {
-            redrawPausedRef.current = () => drawPaused(currentSnapshot);
-        }, [drawPaused, currentSnapshot]);
-
-        const animate = useCallback(() => {
-            if (!pauseRef.current) {
-                drawPaused(currentSnapshot);
+            if (pauseRef.current || currentSnapshot === 0) {
+                restoreFrozen();
+                frozenRef.current = null;
             } else {
-                // Resumed: put the paused screen back so the sweep continues
-                // from where it stopped.
-                if (frozenRef.current) {
-                    restoreFrozen();
-                    frozenRef.current = null;
-                }
-                wglpRefs.current.forEach((wglp) => wglp && wglp.update());
-                requestAnimationFrame(animate);
+                drawPaused(currentSnapshot);
             }
-        }, [pauseRef.current, currentSnapshot, drawPaused, restoreFrozen]);
-
-        useEffect(() => {
-            const frame = requestAnimationFrame(animate);
-            return () => cancelAnimationFrame(frame);
-        }, [animate]);
+        }, [pauseRef, currentSnapshot, drawPaused, restoreFrozen]);
 
         const drawGraph = useCallback(
             (entries: BarEntry[], decorativeCount: number) => {
                 const canvas = canvasRef.current;
                 const container = containerRef.current;
                 if (!canvas || !container) return;
-                if (entries.length === 0 || entries.some((e) => isNaN(e.value))) return;
+                if (entries.length === 0) return;
 
                 container.style.display = 'block';
                 const { width: cssW, height: cssH } = container.getBoundingClientRect();
@@ -609,7 +573,7 @@ const RepForge = forwardRef(
                 entries.forEach((entry, i) => {
                     if (!powerBuffer.current[i]) powerBuffer.current[i] = [];
                     if (powerBuffer.current[i].length >= 500) powerBuffer.current[i].shift();
-                    powerBuffer.current[i].push(entry.value);
+                    if (Number.isFinite(entry.value)) powerBuffer.current[i].push(entry.value);
                 });
 
                 const totalBarsWidth = entries.reduce((sum, e) => sum + unitBarWidth * e.scale, 0) + (slotCount - 1) * barSpace;
@@ -635,7 +599,7 @@ const RepForge = forwardRef(
                 });
 
                 layout.forEach(({ entry, x0, barActW }, i) => {
-                    const v = entry.value;
+                    const v = Number.isFinite(entry.value) ? entry.value : 0;
                     const barY = padding;
                     const alpha = entry.scale;
 
@@ -734,7 +698,7 @@ const RepForge = forwardRef(
                     ctx.fillStyle = axisColor;
                     ctx.font = `bold ${fontLabel}px Arial`;
                     ctx.textAlign = "center";
-                    fillTextVCentered(ctx, entry.value.toFixed(2), labelX, labelY + labelBoxH / 2);
+                    fillTextVCentered(ctx, Number.isFinite(entry.value) ? entry.value.toFixed(2) : "--", labelX, labelY + labelBoxH / 2);
                     ctx.globalAlpha = 1;
                 });
             },
@@ -786,12 +750,13 @@ const RepForge = forwardRef(
         useEffect(() => {
             let frameId: number;
             const loop = () => {
+                if (pauseRef.current) wglpRefs.current.forEach((plot) => plot.update());
                 animateGraphRef.current();
                 frameId = requestAnimationFrame(loop);
             };
             frameId = requestAnimationFrame(loop);
             return () => cancelAnimationFrame(frameId);
-        }, []);
+        }, [pauseRef]);
 
         // Buffers the raw samples (and their live-computed envelope) into the
         // currently active snapshot slot, flipping to the next slot once it's
@@ -831,63 +796,68 @@ const RepForge = forwardRef(
                 updateData(data: number[]) {
                     // While paused, ignore incoming live data entirely; the display
                     // is instead driven by whichever buffered snapshot is selected.
-                    if (!pauseRef.current) return;
+                    if (!pauseRef.current) return counter.current.interrupt();
+                    if (frozenRef.current) {
+                        restoreFrozen();
+                        frozenRef.current = null;
+                    }
 
-                    const currentSelectedChannels = selectedChannelsRef.current;
-                    const envValues: number[] = [];
+                    const missing = counter.current.advance(data[0], data);
+                    if (missing) {
+                        envelopeFilters.current = selectedChannelsRef.current.map(() => new EnvelopeFilter(envelopeSize));
+                        powerBuffer.current = selectedChannelsRef.current.map(() => []);
+                    }
+                    for (let i = 0; i <= missing; i++) {
+                        const row = i === missing ? data : new Array(data.length).fill(NaN);
+                        const currentSelectedChannels = selectedChannelsRef.current;
+                        const envValues: number[] = [];
 
-                    currentSelectedChannels.forEach((channelNumber, index) => {
-                        const lines = linesRefs.current[index];
-                        if (!lines) return;
-                        const [line1, line2] = lines;
-                        if (!line1 || !line2) return;
+                        currentSelectedChannels.forEach((channelNumber, index) => {
+                            const lines = linesRefs.current[index];
+                            if (!lines) return;
+                            const [line1, line2] = lines;
+                            if (!line1 || !line2) return;
 
-                        const rawValue = data[channelNumber];
+                            const rawValue = row[channelNumber];
 
-                        if (sweepPositions.current[index] === undefined) {
-                            sweepPositions.current[index] = 0;
-                        }
-                        const currentPos = sweepPositions.current[index] % line1.numPoints;
+                            if (sweepPositions.current[index] === undefined) {
+                                sweepPositions.current[index] = 0;
+                            }
+                            const currentPos = sweepPositions.current[index] % line1.numPoints;
 
-                        if (!envelopeFilters.current[index]) {
-                            envelopeFilters.current[index] = new EnvelopeFilter(64);
-                        }
-                        const envValue = envelopeFilters.current[index].getEnvelope(Math.abs(rawValue));
-                        envValues[index] = envValue;
+                            const envValue = Number.isFinite(rawValue)
+                                ? envelopeFilters.current[index].getEnvelope(Math.abs(rawValue)) : NaN;
+                            envValues[index] = envValue;
 
-                        try {
-                            line1.setY(currentPos, rawValue);
-                            line2.setY(currentPos, envValue);
-                        } catch (error) {
-                            console.warn(`Error plotting data for line ${index} at position ${currentPos}:`, error);
-                        }
+                            try {
+                                line1.setY(currentPos, rawValue);
+                                line2.setY(currentPos, envValue);
+                            } catch (error) {
+                                console.warn(`Error plotting data for line ${index} at position ${currentPos}:`, error);
+                            }
 
-                        const clearPosition = Math.ceil((currentPos + dataPointCountRef.current / 100) % line1.numPoints);
-                        try {
-                            line1.setY(clearPosition, NaN);
-                            line2.setY(clearPosition, NaN);
-                        } catch (error) {
-                            console.warn(`Error clearing data at position ${clearPosition} for line ${index}:`, error);
-                        }
+                            const clearPosition = (currentPos + Math.ceil(line1.numPoints / 100)) % line1.numPoints;
+                            try {
+                                if (clearPosition !== currentPos) {
+                                    line1.setY(clearPosition, NaN);
+                                    line2.setY(clearPosition, NaN);
+                                }
+                            } catch (error) {
+                                console.warn(`Error clearing data at position ${clearPosition} for line ${index}:`, error);
+                            }
 
-                        sweepPositions.current[index] = (currentPos + 1) % line1.numPoints;
-                    });
+                            sweepPositions.current[index] = (currentPos + 1) % line1.numPoints;
+                        });
 
-                    setBandPowerData(envValues);
-                    processBufferedData(data, envValues);
-
-                    if (previousCounterRef.current !== null) {
-                        const expectedCounter = (previousCounterRef.current + 1) % 256;
-                        if (data[0] !== expectedCounter) {
-                            console.warn(
-                                `Data loss detected in RepForge! Previous counter: ${previousCounterRef.current}, Current counter: ${data[0]}`
-                            );
+                        processBufferedData(row, envValues);
+                        if (i === missing) {
+                            prevBandPowerData.current = envValues;
+                            setBandPowerData(envValues);
                         }
                     }
-                    previousCounterRef.current = data[0];
                 },
             }),
-            [processBufferedData, pauseRef]
+            [processBufferedData, pauseRef, restoreFrozen, envelopeSize]
         );
 
         // The right panel's width scales with how many channels are selected,
@@ -901,14 +871,18 @@ const RepForge = forwardRef(
         const leftPanelWidthPercent = 100 - rightPanelWidthPercent;
 
         return (
-            <div className="flex flex-row flex-1 overflow-auto relative">
+            <div className="stream-split flex flex-row flex-1 overflow-auto relative">
                 {/* Left Panel: raw EMG + envelope */}
                 <main
                     style={{ width: `${leftPanelWidthPercent}%` }}
-                    className="m-3 relative flex bg-highlight rounded-2xl"
+                    className="stream-surface relative flex"
                 >
                     <div
                         ref={canvasContainerRef}
+                        style={{
+                            '--grid-major': theme === 'dark' ? 0.2 : 0.4,
+                            '--grid-minor': theme === 'dark' ? 0.05 : 0.1,
+                        } as React.CSSProperties}
                         className="absolute inset-0 rounded-2xl"
                     />
                 </main>
@@ -916,7 +890,7 @@ const RepForge = forwardRef(
                 {/* Right Panel: band power bar chart */}
                 <main
                     style={{ width: `${rightPanelWidthPercent}%` }}
-                    className="m-3 relative flex overflow-hidden"
+                    className="stream-surface relative flex overflow-hidden"
                 >
                     <div
                         ref={containerRef}

@@ -10,7 +10,8 @@ import { useTheme } from "next-themes";
 import { Heart } from "lucide-react";
 import { WebglPlot, ColorRGBA, WebglLine } from "webgl-plot";
 import { darkThemeColors, lightThemeColors } from "./Colors";
-import { captureLines, restoreLines, type FrozenLines } from "./frozenPlot";
+import { SecondaryCounter } from "./secondaryCounter";
+import { captureLines, restoreLines, plotRate, type FrozenLines } from "./frozenPlot";
 
 interface ECGProps {
     pauseRef: React.RefObject<boolean>;
@@ -22,7 +23,6 @@ interface ECGProps {
     Zoom: number;
 }
 
-const DEFAULT_SAMPLING_RATE = 500;
 const DEFAULT_TIME_BASE_SECONDS = 4;
 
 // Same line color as the Chords visualizer (Canvas.tsx).
@@ -63,20 +63,21 @@ class PanTompkinsDetector {
     bpm = 0;
     private lastRTime = 0;
     private n = 0;
+    get sampleCount() { return this.n; }
 
     constructor(fs: number) {
         this.fs = fs;
         const s = fs / 125;
-        this.MWI_WIN = Math.round(20 * s);
+        this.MWI_WIN = Math.max(1, Math.round(20 * s));
         this.REFRACT = Math.round(25 * s);
-        this.LEARN_N = fs * 2;
+        this.LEARN_N = Math.ceil(fs * 2);
         this.R_BACK = Math.round(22 * s);
         this.R_FWD = Math.round(3 * s);
         this.TW_MIN = Math.round(25 * s);
         this.TW_MAX = Math.round(45 * s);
         this.RECOVER_MIN_GAP = Math.round(fs / 2);
         this.NO_QRS_ABS = fs;
-        this.ECG_HIST_LEN = Math.round(240 * s);
+        this.ECG_HIST_LEN = Math.max(1, Math.round(240 * s));
         this.ecgHist = new Float64Array(this.ECG_HIST_LEN);
         this.slopeHist = new Float64Array(this.ECG_HIST_LEN);
         this.ecgTime = new Uint32Array(this.ECG_HIST_LEN);
@@ -304,7 +305,7 @@ const NUM_SNAPSHOT_FLAGS = 6;
 /** One complete sweep: the signal and its R-peak flags, by sweep position. */
 type Snapshot = { start: number; raw: Float32Array; peaks: Uint8Array };
 
-const makeState = (N: number, fs: number) => ({
+const makeState = (N: number, detector: PanTompkinsDetector) => ({
     N,
     raw: new Float32Array(N),
     peaks: new Uint8Array(N),
@@ -313,7 +314,9 @@ const makeState = (N: number, fs: number) => ({
     winRaw: new Float32Array(N),
     winPeaks: new Uint8Array(N),
     n: 0,
-    detector: new PanTompkinsDetector(fs),
+    detector,
+    counter: new SecondaryCounter(),
+    start: detector.sampleCount,
     lastBeat: -Infinity,
 });
 
@@ -332,29 +335,37 @@ const ECG = forwardRef(
         const lineRef = useRef<WebglLine | null>(null);
         const [bpm, setBpm] = useState<number | null>(null);
 
-        const fs = currentSamplingRate > 0 ? currentSamplingRate : DEFAULT_SAMPLING_RATE;
+        const fs = plotRate(currentSamplingRate);
         const zoomRef = useRef(Zoom);
         zoomRef.current = Zoom;
 
         // Detector state + R-peak flags, indexed by sweep position (sample % N).
-        const stateRef = useRef(makeState(Math.round(fs * timeBase), fs));
+        const stateRef = useRef<ReturnType<typeof makeState> | null>(null);
+        const signalRef = useRef<number | null>(null);
         // Completed sweeps, newest first; the paused view shows one of them.
         const historyRef = useRef<Snapshot[]>([]);
         const viewRef = useRef<Snapshot | null>(null); // null = the live (frozen) screen
         const frozenRef = useRef<FrozenLines | null>(null); // screen at the moment of pausing
 
-        // Build the WebGL plot exactly like the Chords visualizer, and reset
-        // detection whenever channel, sampling rate, time base or theme change.
-        // The plot canvas is keyed on the same values, so this always gets a
-        // fresh canvas / WebGL context.
-        const plotKey = `${selectedChannel}-${fs}-${timeBase}-${theme}`;
+        // Appearance changes must not restart detection or discard the paused view.
+        const plotKey = `${selectedChannel}-${fs}-${timeBase}`;
         useEffect(() => {
             const plotCanvas = plotCanvasRef.current;
             const container = containerRef.current;
             if (!plotCanvas || !container) return;
-            const N = Math.round(fs * timeBase);
-            stateRef.current = makeState(N, fs);
-            setBpm(null);
+            const N = Math.max(1, Math.round(fs * timeBase));
+            const previous = stateRef.current;
+            // A time-base change starts a new sweep, not a new heartbeat stream.
+            if (previous && previous.detector.fs === fs && signalRef.current === selectedChannel) {
+                const next = makeState(N, previous.detector);
+                next.counter = previous.counter;
+                next.lastBeat = previous.lastBeat - previous.n;
+                stateRef.current = next;
+            } else {
+                signalRef.current = selectedChannel;
+                stateRef.current = makeState(N, new PanTompkinsDetector(fs));
+                setBpm(null);
+            }
             // Old sweeps don't match the new window or channel.
             historyRef.current = [];
             viewRef.current = null;
@@ -366,7 +377,7 @@ const ECG = forwardRef(
             const wglp = new WebglPlot(plotCanvas);
             wglp.gScaleY = zoomRef.current;
             wglp.gOffsetY = 0;
-            const line = new WebglLine(getLineColor(selectedChannel, theme), N);
+            const line = new WebglLine(getLineColor(selectedChannel, undefined), N);
             line.offsetY = 0;
             line.lineSpaceX(-1, 2 / N);
             wglp.addLine(line);
@@ -378,7 +389,18 @@ const ECG = forwardRef(
                 lineRef.current = null;
                 wglp.removeAllLines();
             };
-        }, [plotKey, selectedChannel, fs, timeBase, theme, snapShotRef]);
+        }, [plotKey, selectedChannel, fs, timeBase, snapShotRef]);
+
+        useEffect(() => {
+            if (lineRef.current) lineRef.current.color = getLineColor(selectedChannel, theme);
+        }, [theme, selectedChannel, plotKey]);
+
+        const restoreLive = React.useCallback((line: WebglLine) => {
+            if (!frozenRef.current) return;
+            restoreLines([line], frozenRef.current);
+            frozenRef.current = null;
+            viewRef.current = null;
+        }, []);
 
         // Paused: snapshot 0 is the screen as it was when pausing; 1+ steps
         // back through completed sweeps. Back to 0 (or resuming, which resets
@@ -387,9 +409,7 @@ const ECG = forwardRef(
             const line = lineRef.current;
             if (!line) return;
             if (currentSnapshot === 0) {
-                if (frozenRef.current) restoreLines([line], frozenRef.current);
-                frozenRef.current = null;
-                viewRef.current = null;
+                restoreLive(line);
                 return;
             }
             const snap = historyRef.current[currentSnapshot - 1];
@@ -397,7 +417,7 @@ const ECG = forwardRef(
             if (!frozenRef.current) frozenRef.current = captureLines([line]);
             for (let p = 0; p < line.numPoints; p++) line.setY(p, snap.raw[p]);
             viewRef.current = snap;
-        }, [currentSnapshot, plotKey]);
+        }, [currentSnapshot, plotKey, restoreLive]);
 
         useEffect(() => {
             if (wglpRef.current) wglpRef.current.gScaleY = Zoom;
@@ -408,65 +428,78 @@ const ECG = forwardRef(
             () => ({
                 updateData(data: number[]) {
                     // pauseRef.current === false means paused.
-                    if (!pauseRef.current) return;
                     const s = stateRef.current;
+                    if (!pauseRef.current) return s?.counter.interrupt();
                     const line = lineRef.current;
                     const value = data[selectedChannel];
-                    if (!line || value === undefined || isNaN(value)) return;
+                    if (!s || !line || !Number.isFinite(value)) return;
 
-                    const pos = s.n % s.N;
-                    s.raw[pos] = value;
-                    s.peaks[pos] = 0;
-                    if (pos === 0) s.winPeaks.fill(0);
-                    s.winRaw[pos] = value;
-
-                    // Same sweep as the Chords visualizer.
-                    line.setY(pos, value);
-                    const clearPosition = Math.ceil((pos + s.N / 100) % s.N);
-                    if (clearPosition < s.N) {
-                        line.setY(clearPosition, NaN);
-                        s.peaks[clearPosition] = 0;
+                    // The stream may resume before React commits snapshot zero.
+                    restoreLive(line);
+                    const missing = s.counter.advance(data[0], data);
+                    if (missing) {
+                        // Restart RR and filter history, not the sweep or its snapshots.
+                        s.detector = new PanTompkinsDetector(s.detector.fs);
+                        s.start = -(s.n + missing); // detector zero is the next real point
+                        s.lastBeat = -Infinity;
+                        setBpm(null);
                     }
+                    for (let i = 0; i <= missing; i++) {
+                        const point = i === missing ? value : NaN;
+                        const pos = s.n % s.N;
+                        s.raw[pos] = point;
+                        s.peaks[pos] = 0;
+                        if (pos === 0) s.winPeaks.fill(0);
+                        s.winRaw[pos] = point;
 
-                    // R-peak detection on the (ECG-filtered) displayed signal.
-                    // Detector time == s.n, so its R time maps straight onto the sweep.
-                    const rTime = s.detector.process(value);
-                    const regular = s.detector.rrCV() < RR_CV_THRESHOLD;
-                    if (rTime !== null && regular && s.n - rTime < s.N) {
-                        s.peaks[rTime % s.N] = 1;
-                        // The peak is found a few samples late: it may belong to
-                        // the sweep that was just saved.
-                        const windowStart = s.n - pos;
-                        const last = historyRef.current[0];
-                        if (rTime >= windowStart) s.winPeaks[rTime % s.N] = 1;
-                        else if (last && rTime >= last.start) last.peaks[rTime % s.N] = 1;
-                        s.lastBeat = rTime;
-                        const b = s.detector.bpm;
-                        setBpm(b >= 30 && b <= 220 ? Math.round(b) : null);
-
-                        const heart = heartRef.current;
-                        if (heart) {
-                            heart.style.transform = "scale(1.35)";
-                            setTimeout(() => { heart.style.transform = "scale(1)"; }, 120);
+                        // Same sweep as the Chords visualizer.
+                        line.setY(pos, point);
+                        const clearPosition = (pos + Math.ceil(s.N / 100)) % s.N;
+                        if (clearPosition !== pos) {
+                            line.setY(clearPosition, NaN);
+                            s.peaks[clearPosition] = 0;
                         }
-                    }
 
-                    // Sweep complete: save it for stepping back while paused.
-                    if (pos === s.N - 1) {
-                        historyRef.current = [
-                            { start: s.n - pos, raw: s.winRaw.slice(), peaks: s.winPeaks.slice() },
-                            ...historyRef.current,
-                        ].slice(0, MAX_SNAPSHOTS);
-                        snapShotRef.current = Array.from(
-                            { length: NUM_SNAPSHOT_FLAGS },
-                            (_, i) => i < historyRef.current.length
-                        );
-                    }
+                        // R-peak detection on the (ECG-filtered) displayed signal.
+                        const peak = i === missing ? s.detector.process(value) : null;
+                        const rTime = peak === null ? null : peak - s.start;
+                        const regular = s.detector.rrCV() < RR_CV_THRESHOLD;
+                        if (rTime !== null && rTime >= 0 && regular && s.n - rTime < s.N) {
+                            s.peaks[rTime % s.N] = 1;
+                            // The peak is found a few samples late: it may belong to
+                            // the sweep that was just saved.
+                            const windowStart = s.n - pos;
+                            const last = historyRef.current[0];
+                            if (rTime >= windowStart) s.winPeaks[rTime % s.N] = 1;
+                            else if (last && rTime >= last.start) last.peaks[rTime % s.N] = 1;
+                            s.lastBeat = rTime;
+                            const b = s.detector.bpm;
+                            setBpm(b >= 30 && b <= 220 ? Math.round(b) : null);
 
-                    s.n++;
+                            const heart = heartRef.current;
+                            if (heart) {
+                                heart.style.transform = "scale(1.35)";
+                                setTimeout(() => { heart.style.transform = "scale(1)"; }, 120);
+                            }
+                        }
+
+                        // Sweep complete: save it for stepping back while paused.
+                        if (pos === s.N - 1) {
+                            historyRef.current = [
+                                { start: s.n - pos, raw: s.winRaw.slice(), peaks: s.winPeaks.slice() },
+                                ...historyRef.current,
+                            ].slice(0, MAX_SNAPSHOTS);
+                            snapShotRef.current = Array.from(
+                                { length: NUM_SNAPSHOT_FLAGS },
+                                (_, i) => i < historyRef.current.length
+                            );
+                        }
+
+                        s.n++;
+                    }
                 },
             }),
-            [pauseRef, selectedChannel, fs, snapShotRef]
+            [pauseRef, selectedChannel, snapShotRef, restoreLive]
         );
 
         // Render loop: WebGL trace + peak markers on a transparent overlay that
@@ -501,6 +534,7 @@ const ECG = forwardRef(
                 ctx.clearRect(0, 0, W, H);
 
                 const s = stateRef.current;
+                if (!s) return;
                 const zoom = zoomRef.current;
                 // Markers of the sweep on screen: a past one while stepping back.
                 const view = viewRef.current ?? s;
@@ -536,7 +570,7 @@ const ECG = forwardRef(
             major ? (isDark ? 0.2 : 0.4) : (isDark ? 0.05 : 0.1);
 
         return (
-            <main className="flex flex-col flex-[1_1_0%] min-h-80 bg-highlight rounded-2xl m-4 relative">
+            <main className="stream-panel flex flex-col flex-[1_1_0%] min-h-64 relative">
                 <div className="absolute inset-0 pointer-events-none">
                     {Array.from({ length: 99 }, (_, k) => k + 1).map((j) => (
                         <div key={`x${j}`} className="absolute bg-[rgb(128,128,128)]"

@@ -19,3 +19,8 @@ export function restoreLines(lines: (WebglLine | undefined)[], frozen: FrozenLin
     lines.forEach((line, i) => line!.xy.set(frozen[i]));
     return true;
 }
+// Device metadata can be missing during connection. Bound allocations to
+// one million points at the toolbar's longest (10 s) time base.
+export function plotRate(rate: number): number {
+    return rate > 0 && rate <= 100_000 ? rate : 500;
+}

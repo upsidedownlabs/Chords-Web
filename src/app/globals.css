@@ -188,3 +188,44 @@
   border-radius: 50%;
   cursor: pointer;
 }
+/* Stream workspace: one responsive inset for header, plots and control dock. */
+.stream-workspace { --stream-gap: 12px; min-height: 100dvh; }
+@media (max-width: 640px) { .stream-workspace { --stream-gap: 8px; } }
+.stream-workspace .stream-nav { margin-inline: var(--stream-gap); }
+.stream-panel, .stream-surface {
+  background-color: hsl(var(--highlight));
+  border-radius: 10px;
+  box-shadow: 0 0 0 1px hsl(var(--border) / .85);
+}
+.stream-panel, .stream-split {
+  margin: var(--stream-gap) var(--stream-gap) 0;
+  overflow: hidden;
+}
+.stream-split, .stream-row { gap: var(--stream-gap); }
+.stream-label {
+  margin: 10px 12px;
+  color: hsl(var(--muted-foreground));
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+[data-stream-dock] { margin: var(--stream-gap); }
+[data-stream-tools] > button, .stream-playback button {
+  height: 36px;
+  min-width: 36px;
+  padding-inline: 10px;
+  font-size: 13px;
+  font-weight: 500;
+  background-color: hsl(var(--muted));
+  color: hsl(var(--foreground));
+}
+[data-stream-tools] > button { border-radius: 7px; }
+.stream-playback button { border-radius: 0; }
+[data-stream-tools] > button:is(:hover, [data-state='open']),
+.stream-playback button:hover { background-color: hsl(var(--border)); }
+[data-stream-tools] > button:has(.lucide-circle-stop) {
+  background-color: hsl(var(--destructive));
+  color: white;
+}
