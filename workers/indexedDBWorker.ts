@@ -26,7 +26,8 @@ async function deleteSaved(db:IDBDatabase, filename?:string) {
     const remove = () => recordingTransaction(db, 'readwrite', async (files, chunks) => {
         if (!globalThis.navigator?.locks) {
             const entries:FileMetadata[] = await resultOf(files.getAll());
-            if (entries.some(f => (!filename || f.filename===filename) && f.openRecording))
+            if (entries.some(f => (!filename || f.filename === filename) &&
+                f.openRecording && f.stoppedRecording !== f.openRecording))
                 throw Error('Cannot verify whether another tab is recording.');
         }
         if (filename) {
@@ -46,6 +47,14 @@ async function deleteSaved(db:IDBDatabase, filename?:string) {
 // silently fall back to the legacy standalone writer.
 let lifecycle = false;
 
+// Invalidate only after commit. Never send filenames or sample data across tabs.
+function notifyRecordingsChanged(action: string) {
+    try {
+        const channel = new BroadcastChannel('ChordsRecordings:changed');
+        try { channel.postMessage(action); } finally { channel.close(); }
+    } catch { /* Focus refresh is the fallback when messaging is unavailable. */ }
+}
+
 // Reply exactly once per request, even if opening the database fails. The
 // queue orders stop-time writes before rename and subsequent exports.
 let messageQueue: Promise<void> = Promise.resolve();
@@ -59,6 +68,9 @@ self.onmessage = ({ data: message }) => {
             if (action === 'write' && lifecycle && !active) throw new Error('No active recording.');
             db = await openIndexedDB(action === 'saveRecoveryZip');
             const result = await handleMessage(db, message);
+            if (['beginRecording','renameRecording','deleteFile','deleteAll'].includes(action)) {
+                notifyRecordingsChanged(action);
+            }
             self.postMessage({ requestId, action, filename, success: true, ...result });
         } catch (error) {
             // Includes failures to open the database. Never depend on another
@@ -83,13 +95,35 @@ const handleMessage = async (db: IDBDatabase, message: MessageEvent['data']) => 
             await holdCapture();
             active = await beginRecording(db, files);
             break;
-        case 'finishRecording':
-            if (!active || active.failed || !Array.isArray(files) || files.length !== active.files.length ||
-                !active.files.every(name => files.includes(name)) || message.interrupted !== false) {
-                throw new Error('Incomplete recording. Try the read-only recovery export.');
+        case 'finishRecording': {
+            const session = active;
+            if (!session) throw new Error('Incomplete recording. Try the read-only recovery export.');
+            let hasRows: boolean;
+            try {
+                if (session.failed || !Array.isArray(files) || files.length !== session.files.length ||
+                    !session.files.every(name => files.includes(name)) || message.interrupted !== false) {
+                    throw new Error('Incomplete recording. Try the read-only recovery export.');
+                }
+                hasRows = await finishRecording(db, session, message.requirePair === true);
+            } catch (error) {
+                // The queue retires this owner on every explicit finish. Keep
+                // the export guard and attest only to reservations it still owns.
+                await recordingTransaction(db, 'readwrite', async metadata => {
+                    for (const filename of session.files) {
+                        const file: FileMetadata | undefined = await resultOf(metadata.get(filename));
+                        if (file?.openRecording === session.id) {
+                            file.stoppedRecording = session.id;
+                            metadata.put(file);
+                        }
+                    }
+                });
+                throw error;
             }
-            await finishRecording(db, active, message.requirePair === true);
+            // An empty capture commits the reservation deletion before reporting failure.
+            notifyRecordingsChanged(action);
+            if (!hasRows && message.cancelEmpty !== true) throw new Error('No recording samples received.');
             break;
+        }
         case 'write':
             await writeToIndexedDB(db, data, filename, columns, message.rawADC === true, message.acquisition, message.timing);
             break;
@@ -143,6 +177,7 @@ interface FileMetadata {
     filename: string;
     // Missing on legacy files, session UUID while open, null once finalized.
     openRecording?: string | null;
+    stoppedRecording?: string;
     reservationId?: string;
     totalChunks: number;
     totalRecords: number;
@@ -251,7 +286,7 @@ const beginRecording = (db: IDBDatabase, files: string[]) =>
 
 const finishRecording = async (db: IDBDatabase, session: RecordingSession, requirePair: boolean) => {
     if (requirePair && session.files.length !== 2) throw Error("Incomplete recording: missing stream.");
-    const recorded = await recordingTransaction(db, 'readwrite', async metadata => {
+    return recordingTransaction(db, 'readwrite', async metadata => {
         let hasRows = false;
         for (const filename of session.files) {
             const file: FileMetadata = await resultOf(metadata.get(filename));
@@ -267,7 +302,6 @@ const finishRecording = async (db: IDBDatabase, session: RecordingSession, requi
         }
         return hasRows;
     });
-    if (!recorded) throw new Error('No recording samples received.');
 };
 
 const writeToIndexedDB = (db: IDBDatabase, data: number[][], filename: string, columns?: string[], rawADC = false, acquisition?: FileMetadata['acquisition'], timing?: number[][]) =>
@@ -376,6 +410,37 @@ const recordingFolderName = (filename: string) =>
 
 // Recovery is a separate, opt-in raw snapshot. Do not join across gaps,
 // assume an orphan's schema, or use stored filenames as archive paths.
+interface SkippedRow { rowIndex: number; error: string }
+interface RecoveryChunk {
+    filename: string;
+    chunkIndex: number;
+    skippedRows?: SkippedRow[];
+}
+const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+// A damaged timing array has its own indices. Keep those indices even if
+// signal rows are skipped or the timing count differs from the row count.
+const inspectRecoveryTiming = (timing: number[][] | undefined, count: number, filename: string) => {
+    try {
+        validateTiming(timing, count, filename);
+        return { aligned: timing };
+    } catch (error) {
+        const timingError = errorMessage(error);
+        if (!Array.isArray(timing)) return { timingError };
+        const recoveredTiming: { timingIndex: number; values: number[] }[] = [];
+        const skippedTimingIndices: number[] = [];
+        for (const [timingIndex, values] of timing.entries()) {
+            if (Array.isArray(values) && Array.from(values).every(Number.isFinite)) {
+                recoveredTiming.push({ timingIndex, values });
+            } else {
+                skippedTimingIndices.push(timingIndex);
+            }
+        }
+        if (!skippedTimingIndices.length) return { timingError, unalignedTiming: timing };
+        return { timingError, recoveredTiming, skippedTimingIndices };
+    }
+};
+
 const saveRecoveryZip = async (db: IDBDatabase) => {
     const zip = new JSZip();
     await recordingTransaction(db, 'readonly', async (files, chunks) => {
@@ -384,29 +449,52 @@ const saveRecoveryZip = async (db: IDBDatabase) => {
         if (!keys.length) throw new Error('No stored chunks to recover.');
         // JSZip writes classic ZIP (one entry per chunk plus the manifest).
         if (keys.length >= 65534) throw new Error('Too many chunks for one recovery ZIP.');
-        const entries: { filename: string; chunkIndex: number; rows: number; path: string; unalignedTiming?: unknown }[] = [];
+        const entries: (RecoveryChunk & { rows: number; path: string })[] = [];
+        const skippedChunks: (RecoveryChunk & { error: string })[] = [];
         for (const key of keys) {
-            const { filename, chunkIndex, data, timing } = await resultOf(chunks.get(key));
-            if (!Array.isArray(data) || !data.length) throw new Error(`Unreadable chunk in '${filename}'.`);
-            const path = `chunk-${entries.length + 1}.csv`;
-            const rows = [];
+            const [filename, chunkIndex] = key as [string, number];
+            let chunk;
+            try {
+                const request = chunks.get(key);
+                // A failed get normally aborts the snapshot, including later reads.
+                request.addEventListener('error', event => event.preventDefault());
+                chunk = await resultOf(request);
+            } catch (error) {
+                skippedChunks.push({ filename, chunkIndex, error: errorMessage(error) });
+                continue;
+            }
+            if (!Array.isArray(chunk?.data) || !chunk.data.length) {
+                skippedChunks.push({ filename, chunkIndex, error: 'Missing or empty row array.' });
+                continue;
+            }
+            const { data, timing } = chunk;
+            const rows: string[] = [];
+            const skippedRows: SkippedRow[] = [];
             let width: number | undefined;
-            // Never guess how to align damaged timing. Preserve it separately
-            // in the manifest so the original signal rows remain recoverable.
-            let aligned = timing;
-            try { validateTiming(timing, data.length, filename); } catch { aligned = undefined; }
+            const { aligned, ...timingReport } = inspectRecoveryTiming(timing, data.length, filename);
             for (const [index, row] of data.entries()) {
-                width = validateRow(row, filename, width);
+                try {
+                    width = validateRow(row, filename, width);
+                } catch (error) {
+                    skippedRows.push({ rowIndex: index, error: errorMessage(error) });
+                    continue;
+                }
                 rows.push(aligned ? [row[0], ...aligned[index], ...row.slice(1)].join(',') : row.join(','));
             }
-            const header = Array.from({ length: data[0].length }, (_, i) => i ? `Value${i}` : 'Counter');
+            if (width === undefined) {
+                skippedChunks.push({ filename, chunkIndex, skippedRows, ...timingReport, error: 'No readable signal rows.' });
+                continue;
+            }
+            const path = `chunk-${entries.length + 1}.csv`;
+            const header = Array.from({ length: width }, (_, i) => i ? `Value${i}` : 'Counter');
             if (aligned) header.splice(1, 0, ...timingColumns);
             zip.file(path, [header.join(','), ...rows].join('\n'));
-            entries.push({ filename, chunkIndex, rows: rows.length, path, unalignedTiming: aligned ? undefined : timing });
+            entries.push({ filename, chunkIndex, rows: rows.length, path, ...timingReport,
+                skippedRows: skippedRows.length ? skippedRows : undefined });
         }
         zip.file('RECOVERY.json', JSON.stringify({
-            warning: 'Read-only recovery. Rows may be incomplete. Metadata is unverified; values are in stored order.',
-            metadata, chunks: entries,
+            warning: 'Read-only recovery. Rows may be incomplete. Metadata is unverified. Row and timing indices are zero-based within each stored chunk.',
+            metadata, chunks: entries, skippedChunks,
         }, null, 2));
     });
     return zip.generateAsync({ type: 'blob' });

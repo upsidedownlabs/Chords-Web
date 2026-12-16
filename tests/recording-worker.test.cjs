@@ -10,16 +10,17 @@ const integration = (name, fn) => test(name, { timeout: 5000 }, fn);
 // A fake IndexedDB factory represents a separate browser origin. Scope real
 // Web Locks the same way; two workers sharing one factory still contend.
 const origins = new WeakMap();
-function worker(indexedDB = new idb.IDBFactory()) {
+function worker(indexedDB = new idb.IDBFactory(), locks = true) {
     if (!origins.has(indexedDB)) origins.set(indexedDB, crypto.randomUUID());
-    const nav = { locks: globalThis.navigator?.locks && { request: (key, ...args) =>
-        navigator.locks.request(origins.get(indexedDB) + ':' + key, ...args) } };
+    const nav = { locks: locks === true ? globalThis.navigator?.locks && { request: (key, ...args) =>
+        navigator.locks.request(origins.get(indexedDB) + ':' + key, ...args) } : locks };
     const { outputText } = ts.transpileModule(readFileSync('workers/indexedDBWorker.ts', 'utf8'), {
         compilerOptions: { module: ts.ModuleKind.CommonJS, esModuleInterop: true, target: ts.ScriptTarget.ES2022 },
     });
     const replies = [];
     const self = { postMessage: reply => replies.shift()(reply) };
-    new Function('self', 'indexedDB', 'IDBKeyRange', 'exports', 'require', 'navigator', outputText)(self, indexedDB, idb.IDBKeyRange, {}, require, nav);
+    new Function('self', 'indexedDB', 'IDBKeyRange', 'exports', 'require', 'navigator', 'globalThis', outputText)(
+        self, indexedDB, idb.IDBKeyRange, {}, require, nav, { navigator: nav });
     let requestId = 0;
     return (action, payload = {}) => new Promise(resolve => {
         replies.push(resolve);
@@ -314,6 +315,23 @@ integration('explicit recovery includes orphan and mismatched rows in key order,
     assert.equal((await send('saveAsZip')).success, false);
 });
 
+integration('unrepresentable timing cannot break recovery or silently turn into null samples', async t => {
+    const { send } = await legacyFixture(t, (_, chunks) => {
+        chunks.put({ filename: 'A.csv', chunkIndex: 0, data: [[0, 10], [1, 20], [2, 30]],
+            timing: [[10, NaN, 0], [11, 100n, 0], [12, 120, 1]] });
+    });
+    const reply = await send('saveRecoveryZip');
+    assert.ok(reply.success, reply.error);
+    const zip = await JSZip.loadAsync(await reply.blob.arrayBuffer());
+    const manifest = JSON.parse(await zip.file('RECOVERY.json').async('string'));
+    const [chunk] = manifest.chunks;
+    assert.equal(await zip.file(chunk.path).async('string'), 'Counter,Value1\n0,10\n1,20\n2,30');
+    assert.equal(chunk.unalignedTiming, undefined);
+    assert.deepEqual(chunk.recoveredTiming, [{ timingIndex: 2, values: [12, 120, 1] }]);
+    assert.deepEqual(chunk.skippedTimingIndices, [0, 1]);
+    assert.ok(chunk.timingError);
+});
+
 integration('recovery works with orphan rows alone and no metadata', async t => {
     const { send } = await legacyFixture(t, files => files.clear());
     assert.deepEqual((await send('getFileCountFromIndexedDB')).allData, []);
@@ -325,6 +343,44 @@ integration('recovery never creates a missing database', async () => {
     const reply = await worker(factory)('saveRecoveryZip');
     assert.equal(reply.success, false);
     assert.deepEqual(await factory.databases(), []);
+});
+
+integration('recovery records unreadable chunks and original skipped row indices while salvaging later rows', async t => {
+    const filename = 'A.csv';
+    const { send } = await legacyFixture(t, (_, chunks) => {
+        chunks.put({ filename, chunkIndex: 0, data: null });
+        chunks.add({ filename, chunkIndex: 1, data: [null, [1, 11], [2, NaN], [3, 33]],
+            timing: [[40, 400, 0], [41, 410, 1], [42, 420, 2], [43, 430, 3]] });
+        chunks.add({ filename, chunkIndex: 2, data: ['invalid', []] });
+        chunks.add({ filename, chunkIndex: 3, data: [[7, 17]] });
+        chunks.add({ filename, chunkIndex: 4, data: [[8, 18], [9, 19]], timing: [[80, 800, 0]] });
+    });
+    const clone = globalThis.structuredClone;
+    t.mock.method(globalThis, 'structuredClone', (value, ...args) => {
+        if (value?.filename === filename && value.chunkIndex === 3) throw new Error('Chunk read failed');
+        return clone(value, ...args);
+    });
+    const reply = await send('saveRecoveryZip');
+    assert.ok(reply.success, reply.error);
+    const zip = await JSZip.loadAsync(await reply.blob.arrayBuffer());
+    const manifest = JSON.parse(await zip.file('RECOVERY.json').async('string'));
+    assert.deepEqual(manifest.skippedChunks.map(c => [c.filename, c.chunkIndex]), [
+        [filename, 0], [filename, 2], [filename, 3],
+    ]);
+    for (const chunk of manifest.skippedChunks) assert.ok(chunk.error);
+    assert.match(manifest.skippedChunks[2].error, /Chunk read failed/);
+    assert.deepEqual(manifest.chunks.map(c => [c.chunkIndex, c.rows]), [[1, 2], [4, 2]]);
+    const [partial, untimed] = manifest.chunks;
+    for (const [chunk, indices] of [[partial, [0, 2]], [manifest.skippedChunks[1], [0, 1]]]) {
+        assert.deepEqual(chunk.skippedRows.map(r => r.rowIndex), indices);
+        for (const row of chunk.skippedRows) assert.ok(row.error);
+    }
+    assert.equal(await zip.file(partial.path).async('string'),
+        'Counter,Sequence,Device_us,Flags,Value1\n1,41,410,1,11\n3,43,430,3,33');
+    assert.equal(await zip.file(untimed.path).async('string'), 'Counter,Value1\n8,18\n9,19');
+    assert.deepEqual(untimed.unalignedTiming, [[80, 800, 0]]);
+    assert.match(untimed.timingError, /timing/i);
+    assert.equal((await send('saveAsZip')).success, false);
 });
 const pair = ['Run.csv', 'Run-Accel.csv'];
 async function expectBlocked(send, files) {
@@ -350,6 +406,40 @@ integration('open pair survives worker loss; a replacement cannot certify or ove
     assert.equal((await restart('beginRecording', { files: pair })).success, false);
     await expectBlocked(restart, pair);
     assert.ok((await restart('saveRecoveryZip')).success);
+});
+
+integration('empty signal finish broadcasts after deletion commits despite reporting no samples', async t => {
+    const db = new idb.IDBFactory();
+    const owner = worker(db), other = worker(db);
+    const files = [pair[0]];
+    assert.ok((await owner('beginRecording', { files })).success);
+    const events = [];
+    const remove = idb.IDBObjectStore.prototype.delete;
+    t.mock.method(idb.IDBObjectStore.prototype, 'delete', function (key) {
+        if (this.name === 'FileMetadata' && key === files[0]) {
+            this.transaction.addEventListener('complete', () => events.push('committed'));
+        }
+        return remove.call(this, key);
+    });
+    t.mock.method(BroadcastChannel.prototype, 'postMessage', function (action) {
+        events.push([this.name, action]);
+    });
+    const stop = await owner('finishRecording', { files, interrupted: false });
+    assert.equal(stop.success, false);
+    assert.match(stop.error, /no recording samples/i);
+    assert.deepEqual((await other('listRecordings')).recordings, []);
+    assert.deepEqual(events, ['committed', ['ChordsRecordings:changed', 'finishRecording']]);
+});
+
+integration('interrupted empty pair keeps both reservations without broadcasting a finish', async t => {
+    const db = new idb.IDBFactory();
+    const owner = worker(db), other = worker(db);
+    assert.ok((await owner('beginRecording', { files: pair })).success);
+    const broadcast = t.mock.method(BroadcastChannel.prototype, 'postMessage', () => {});
+    const stop = await owner('finishRecording', { files: pair, interrupted: true, requirePair: true });
+    assert.equal(stop.success, false);
+    assert.equal(broadcast.mock.callCount(), 0);
+    await expectBlocked(other, pair);
 });
 integration('queued clean finish drops empty partner and preserves first batch schema through rename', async () => {
     const send = worker();
@@ -432,7 +522,7 @@ integration('timed rows span chunk boundaries without shifting selected channels
     }
     assert.ok((await send('write', { filename: pair[1], columns: ['X', 'Y', 'Z'],
         data: [[2, -1, 3, 4]], timing: [[0, 4294967295, 1]] })).success);
-    assert.ok((await send('finishRecording', { files: pair, interrupted: false })).success);
+    assert.ok((await send('finishRecording', { files: pair, interrupted: false, requirePair: true })).success);
     const restart = worker(factory);
     const selectedChannels = [2, 1];
     const expected = ['Counter,Sequence,Device_us,Flags,Channel2_ADC_counts,Channel1_ADC_counts',
@@ -489,6 +579,12 @@ integration('fresh worker cannot silently append to a finalized capture', async 
     assert.equal((await restart('write', { filename, data: [[2, 22]] })).success, false);
     assert.equal(await (await restart('saveDataByFilename', { filename })).blob.text(), 'Counter,Channel1\n1,11');
 });
+integration('disconnect during reservation retires empty names without a recording error', async () => {
+    const send = worker();
+    assert.ok((await send('beginRecording', {files: pair})).success);
+    assert.ok((await send('finishRecording', {files: pair, interrupted:false, cancelEmpty:true})).success);
+    assert.deepEqual((await send('listRecordings')).recordings, []);
+});
 integration('a declared motion stream cannot silently disappear on clean finish',async()=>{
  const send=worker();await send('beginRecording',{files:pair});
  await send('write',{filename:pair[0],data:[[1,2,3,4]]});
@@ -531,6 +627,76 @@ integration('another tab cannot delete a live reservation or clear all its data'
  assert.ok((await owner('finishRecording',{files:pair,interrupted:false})).success);
  assert.ok((await other('deleteFile',{filename:pair[0]})).success);
 });
+
+integration('shared capture lock blocks deletion before reservation metadata commits', async () => {
+    const db = new idb.IDBFactory();
+    const granted = Promise.withResolvers();
+    const startReservation = Promise.withResolvers();
+    let held;
+    const locks = {
+        async request(name, options, callback) {
+            const lock = { name, mode: options.mode };
+            if (lock.mode === 'shared') {
+                held = lock;
+                granted.resolve();
+                try {
+                    await startReservation.promise;
+                    return await callback(lock);
+                } finally { held = undefined; }
+            }
+            assert.equal(lock.mode, 'exclusive');
+            assert.equal(options.ifAvailable, true);
+            return callback(held?.name === name ? null : lock);
+        },
+    };
+    const owner = worker(db, locks), other = worker(db, locks);
+    const filename = 'Saved.csv';
+    assert.ok((await other('write', { filename, data: [[0, 4]] })).success);
+    const begin = owner('beginRecording', { files: pair });
+    try {
+        await granted.promise;
+        assert.deepEqual((await other('getFileCountFromIndexedDB')).allData, [filename]);
+        for (const action of ['deleteFile', 'deleteAll']) {
+            const reply = await other(action, { filename });
+            assert.equal(reply.success, false);
+            assert.match(reply.error, /stop recording in other tabs/i);
+        }
+        assert.deepEqual((await other('getFileCountFromIndexedDB')).allData, [filename]);
+    } finally { startReservation.resolve(); }
+    assert.ok((await begin).success);
+    assert.ok((await owner('write', { filename: pair[0], data: [[0, 5]] })).success);
+    assert.ok((await owner('finishRecording', { files: pair, interrupted: false })).success);
+    assert.ok((await other('deleteAll')).success);
+});
+
+for (const reason of ['interruption', 'failed write', 'missing required stream']) {
+    integration(`without Web Locks only the owner can mark an incomplete stop deletable after ${reason}`, async () => {
+        const db = new idb.IDBFactory();
+        const owner = worker(db, false);
+        const other = worker(db, false);
+        assert.ok((await owner('beginRecording', { files: pair })).success);
+        assert.ok((await owner('write', { filename: pair[0], data: [[1, 12]] })).success);
+        // A replacement has no proof that the owner has stopped, even after it receives a finish.
+        assert.equal((await other('finishRecording', { files: pair, interrupted: true })).success, false);
+        assert.equal((await other('deleteFile', { filename: pair[0] })).success, false);
+        assert.equal((await other('deleteAll')).success, false);
+        if (reason === 'failed write') {
+            assert.equal((await owner('write', { filename: pair[1], data: [[1, 12]], timing: [] })).success, false);
+        }
+        const stop = await owner('finishRecording', { files: pair,
+            interrupted: reason === 'interruption', requirePair: reason === 'missing required stream' });
+        assert.equal(stop.success, false);
+        const renamed = await owner('renameRecording', { files: pair, base: 'Run', newBase: 'Stopped' });
+        assert.ok(renamed.success, renamed.error);
+        const restart = worker(db, false);
+        await expectBlocked(restart, renamed.renamed);
+        assert.equal((await restart('renameRecording', { files: renamed.renamed, base: 'Stopped', newBase: 'Other' })).success, false);
+        assert.ok((await restart('saveRecoveryZip')).success);
+        assert.ok((await restart('deleteFile', { filename: renamed.renamed[0] })).success);
+        assert.ok((await restart('deleteAll')).success);
+        assert.deepEqual((await restart('getFileCountFromIndexedDB')).allData, []);
+    });
+}
 integration('a failed reservation cannot rename the original recording',async()=>{
  const db=new idb.IDBFactory(),owner=worker(db),other=worker(db);
  await owner('write',{filename:pair[0],data:[[0,4]]});

@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useEffectEvent, useRef, useState } from 'react';
 import { Download, FileArchive, Trash2 } from 'lucide-react';
 import { splitRecordingName } from './recordingName';
 import { Button } from './ui/button';
@@ -16,9 +16,9 @@ type Props = {
 function RecordingName({ name }: { name: string }) {
     const [stem, suffix] = splitRecordingName(name);
     return (
-        <p title={name} className="flex min-w-0 items-baseline whitespace-nowrap text-[13px] font-medium leading-5">
+        <p title={name} className="flex min-w-0 items-baseline whitespace-nowrap text-[13px] font-normal text-foreground leading-5">
             <span className="min-w-0 truncate">{stem}</span>
-            <span className="shrink-0 tabular-nums text-xs font-normal text-muted-foreground">{suffix}</span>
+            <span className="shrink-0">{suffix}</span>
         </p>
     );
 }
@@ -32,6 +32,9 @@ export default function RecordingsMenu({ recording, list, width, download, remov
     const [selected, setSelected] = useState<number[]>([]);
     const [deleting, setDeleting] = useState<{ name?: string }>();
     const generation = useRef(0);
+    const [opened, setOpened] = useState(false);
+    const [revision, setRevision] = useState(0);
+    const refreshed = useRef(0);
     const incomplete = files.some(f => f.incomplete);
 
     // A reply from a closed popover must not replace a later selection.
@@ -56,11 +59,28 @@ export default function RecordingsMenu({ recording, list, width, download, remov
         setPicker({ name, options });
         setSelected(options);
     });
+    // A remote commit can arrive during the initial list request or a picker.
+    // Defer refresh rather than cancelling the in-flight user action.
+    const reload = useEffectEvent(refresh);
+    useEffect(() => {
+        if (!opened) return;
+        const changed = () => setRevision(n => n + 1);
+        const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('ChordsRecordings:changed') : null;
+        channel?.addEventListener('message', changed);
+        window.addEventListener('focus', changed);
+        return () => { channel?.close(); window.removeEventListener('focus', changed); };
+    }, [opened]);
+    useEffect(() => {
+        if (!opened || busy || picker || deleting || refreshed.current === revision) return;
+        refreshed.current = revision;
+        void reload();
+    }, [opened, busy, picker, deleting, revision]);
     return (
         <Popover onOpenChange={open => {
+            setOpened(open);
             generation.current++;
             reset(); setNotice(''); setBusy(false); setFailed(false); setFiles([]);
-            if (open) void refresh();
+            if (open) setRevision(n => n + 1);
         }}>
             <PopoverTrigger asChild>
                 <Button className="rounded-lg px-3" disabled={recording} aria-label="Recordings"
