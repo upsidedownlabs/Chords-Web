@@ -4,7 +4,7 @@ const { readFileSync } = require('node:fs');
 const ts = require('typescript');
 
 // Run the actual handlers and filters against a controlled transport clock.
-function mount(storage = new Map(), connected = false) {
+function mount(storage = new Map(), connected = false, onError = assert.fail) {
     const compile = source => ts.transpileModule(source, { fileName: 'Connection.tsx', compilerOptions: {
         jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
     } }).outputText;
@@ -18,7 +18,7 @@ function mount(storage = new Map(), connected = false) {
     const hooks = { useState: v => [state++ === 0 ? connected : v, noop], useRef: current => ({ current }), useEffect: noop,
         useCallback: fn => fn, useReducer: () => [0, noop] };
     const mocks = { ...hooks, default: hooks, useTheme: () => ({}), useRouter: noop, jsx: noop, jsxs: noop,
-        toast: { message: noop, error: assert.fail, success: noop } };
+        toast: { message: noop, error: onError, success: noop } };
     const modules = {};
     for (const name of ['bandInfo.ts', 'bleRate.ts', 'bleNotifications.ts', 'filters.tsx', 'boards.ts']) {
         const mod = modules['./' + name.split('.')[0]] = {};
@@ -40,7 +40,10 @@ function mount(storage = new Map(), connected = false) {
     const clock = { time: 0, now() { return this.time; } };
     class Worker {
         addEventListener() {}
-        postMessage(msg) { if (msg.action === 'write') saved.push(...msg.data); }
+        postMessage(msg) {
+            if (msg.action === 'beginRecording') this.onmessage({data:{requestId:msg.requestId}});
+            if (msg.action === 'write') saved.push(...msg.data);
+        }
     }
     new Function('exports', 'require', 'navigator', 'Worker', 'setInterval', 'performance', 'localStorage', 'setTimeout', 'console', code)(mod,
         id => modules[id] ?? mocks, nav, Worker, noop, clock, {
@@ -176,7 +179,13 @@ test('after WHORU upgrade a single matching PID preference, once, without overri
  }
 });
 test('a port opened without a readable stream is closed on setup failure',async()=>{
- const {ui}=mount();let closed=0;
- await assert.rejects(ui.connectToDevice({getInfo:()=>({}),open:async()=>{},close:async()=>{closed++}}),/Failed to connect/);
+ const errors=[];const {ui}=mount(new Map(),false,e=>errors.push(e));let closed=0;
+ await ui.connectToDevice({getInfo:()=>({}),open:async()=>{},close:async()=>{closed++}});
+ assert.deepEqual(errors,['Failed to connect to device.']);
  assert.equal(closed,1);
+});
+test('missing serial writer releases the reader before closing the port',async()=>{
+ const events=[];const {ui}=mount(new Map(),false,e=>events.push(e));
+ await ui.connectToDevice({getInfo:()=>({}),open:async()=>{},readable:{getReader:()=>({cancel:async()=>events.push('cancel'),releaseLock:()=>events.push('release')})},close:async()=>events.push('close')});
+ assert.deepEqual(events,['cancel','release','close','Failed to connect to device.']);
 });

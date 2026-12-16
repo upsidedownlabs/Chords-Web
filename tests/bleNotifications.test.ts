@@ -10,6 +10,14 @@ class Characteristic extends EventTarget {
 }
 
 const handler = () => {};
+test('teardown has a deadline even if an outstanding GATT operation blocks unsubscribe', async () => {
+    const {stream,server}=session();
+    const data=new Characteristic();
+    data.stopNotifications=()=>new Promise<void>(()=>{});
+    await stream.subscribe(data,handler);
+    await Promise.race([stream.close(), new Promise<void>(resolve=>setTimeout(resolve,1200))]);
+    assert.equal(server.connected,false);
+});
 function session() {
     const server = { connected: true, disconnect() { this.connected = false; } };
     return { server, stream: new BleNotifications(server) };

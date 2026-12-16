@@ -13,14 +13,14 @@ class Filter {
 
 // Expose the real packet and UI handlers without rendering the JSX. Keep ref
 // identity across renders so an old transport callback sees a new UI session.
-function mount(datastream = noop) {
+function mount(datastream = noop, accept = true, onPauseChange = noop) {
     const source = readFileSync('src/components/Connection.tsx', 'utf8');
     const body = source.slice(0, source.indexOf('    const viewControls =')).replaceAll('import.meta.url', "'https://localhost/'");
     const { outputText } = ts.transpileModule(body + `
         return { handleRecord, processSample, handleIMUNotification, disconnect, readData,
             imuCharRef, bleRef, readerRef, isDeviceConnectedRef, endTimeRef,
             maxCanvasElementCountRef, deviceConfigRef, notchFiltersRef, onehighRef, EXGFiltersRef,
-            recordingNameRef, workerRef, downloadRecording };
+            togglePause, isRecordingRef, recordingNameRef, workerRef, downloadRecording };
     }; export default Connection;`, {
         fileName: 'Connection.tsx',
         compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -35,7 +35,10 @@ function mount(datastream = noop) {
         useTheme: () => ({}), useRouter: noop, toast: { success: noop, message: noop, warning: noop, error: e => errors.push(e) },
         saveAs: (...args) => downloads.push(args) };
     class Worker {
-        postMessage(msg) { messages.push(structuredClone(msg)); }
+        postMessage(msg) {
+            messages.push(structuredClone(msg));
+            if (accept && msg.action === 'beginRecording') this.onmessage({data:{requestId:msg.requestId}});
+        }
         addEventListener() {}
     }
     const mod = {};
@@ -43,7 +46,7 @@ function mount(datastream = noop) {
         id => id === './plotTiming' ? require('./plotTiming.cjs') : mocks, Worker);
     function render() {
         index = 0;
-        return mod.default(new Proxy({ selectedChannels: [1], selectedChannel: 1, datastream }, { get: (obj, k) => obj[k] ?? noop }));
+        return mod.default(new Proxy({ selectedChannels: [1], selectedChannel: 1, datastream, onPauseChange }, { get: (obj, k) => obj[k] ?? noop }));
     }
     const ui = render();
     ui.deviceConfigRef.current = { sampleLength: 3, maxChannels: 1 };
@@ -52,6 +55,47 @@ function mount(datastream = noop) {
 }
 
 const packet = (...bytes) => new DataView(Uint8Array.from(bytes).buffer);
+test('disconnect while reserving cannot start recording on a later connection', async () => {
+    const {ui,messages}=mount(noop,false);
+    ui.bleRef.current={close:async()=>{}};
+    const start=ui.handleRecord();
+    await ui.handleRecord(); // repeated click while pending
+    await ui.disconnect();
+    ui.workerRef.current.onmessage({data:{requestId:messages[0].requestId}});
+    await start;
+    assert.equal(ui.isRecordingRef.current,false);
+    assert.deepEqual(messages.map(m=>m.action),['beginRecording','finishRecording']);
+    assert.equal(messages[1].cancelEmpty,true);
+});
+test('a delayed reservation blocks Pause and leaves Stop usable after confirmation', async () => {
+    const pauses = [];
+    const {ui, render, messages} = mount(noop, false, value => pauses.push(value));
+    const start = ui.handleRecord();
+    render().togglePause();
+    ui.workerRef.current.onmessage({data:{requestId:messages[0].requestId}});
+    await start;
+    assert.equal(ui.isRecordingRef.current, true);
+    render().togglePause();
+    assert.deepEqual(pauses, []);
+    await render().handleRecord();
+    assert.equal(ui.isRecordingRef.current, false);
+    assert.equal(messages.at(-1).action, 'finishRecording');
+});
+
+test('rejected reservation never starts or flushes a nonexistent recording', async () => {
+    const { ui, messages, errors } = mount(noop, false);
+    const start = ui.handleRecord();
+    ui.processSample(packet(1, 0, 4));
+    const pending = ui.isRecordingRef.current;
+    ui.workerRef.current.onmessage({data:{requestId:messages[0].requestId,error:'Name collision'}});
+    await start;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(messages.map(m=>m.action),['beginRecording']);
+    assert.equal(pending, false);
+    assert.equal(ui.isRecordingRef.current,false);
+    assert.equal(errors.length,1);
+    assert.match(errors[0],/Name collision/);
+});
 const writes = messages => messages.filter(m => m.action === 'write');
 
 async function recordSerial(chunks, draw) {
@@ -59,7 +103,7 @@ async function recordSerial(chunks, draw) {
     ui.maxCanvasElementCountRef.current = 1;
     ui.isDeviceConnectedRef.current = true;
     ui.readerRef.current = { read: () => chunks.length ? { value: chunks.shift() } : { done: true } };
-    ui.handleRecord();
+    await ui.handleRecord();
     await ui.readData();
     return writes(messages).flatMap(m => m.data);
 }
@@ -82,17 +126,17 @@ test('a failed display callback cannot terminate serial capture or skip BLE rows
     const rows = await recordSerial([[0xc7, 0x7c, 1, 0, 9, 1, 0xc7, 0x7c, 2, 0, 8, 1]], fail);
     assert.deepEqual(rows, expected);
     const { ui, messages } = mount(fail);
-    ui.handleRecord();
+    await ui.handleRecord();
     for (const [counter, value] of expected) ui.processSample(packet(counter, 0, value));
-    ui.handleRecord();
+    await ui.handleRecord();
     assert.deepEqual(writes(messages).flatMap(m => m.data), expected);
 });
 
 test('overlapping downloads keep their own filename and surface failed writes', async () => {
     const { ui, messages, errors, downloads } = mount();
-    ui.handleRecord();
+    await ui.handleRecord();
     ui.processSample(packet(1, 0, 4));
-    ui.handleRecord();
+    await ui.handleRecord();
     ui.downloadRecording('A.csv');
     ui.downloadRecording('B.csv');
     const worker = ui.workerRef.current;
@@ -106,12 +150,12 @@ test('overlapping downloads keep their own filename and surface failed writes', 
     assert.match(errors.join(' '), /Quota exceeded/);
 });
 
-test('BLE: 520 then 480 rows in rapid succession survive rerenders without mixing', () => {
+test('BLE: 520 then 480 rows in rapid succession survive rerenders without mixing', async () => {
     const { ui, render, messages } = mount();
     for (const [length, tag] of [[520, 1], [480, 2]]) {
-        render().handleRecord();
+        await render().handleRecord();
         for (let i = 0; i < length; i++) ui.processSample(packet(i + (tag - 1) * 520, 0, tag));
-        render().handleRecord();
+        await render().handleRecord();
     }
     const batches = writes(messages);
     assert.deepEqual(batches.map(m => m.data.length), [500, 20, 480]);
@@ -121,9 +165,9 @@ test('BLE: 520 then 480 rows in rapid succession survive rerenders without mixin
         Array.from({ length: n }, (_, j) => [(j + i * 520) % 256, i + 1])));
 });
 
-test('time limit closes immediately even when React defers state updates', () => {
+test('time limit closes immediately even when React defers state updates', async () => {
     const { ui, messages } = mount();
-    ui.handleRecord();
+    await ui.handleRecord();
     ui.endTimeRef.current = 0;
     ui.processSample(packet(0, 0, 8));
     ui.processSample(packet(1, 0, 9));
@@ -135,7 +179,7 @@ test('BLE drop flushes both files exactly once before rename', async () => {
     ui.imuCharRef.current = {};
     let closed = false;
     ui.bleRef.current = { close: async () => { closed = true; } };
-    ui.handleRecord();
+    await ui.handleRecord();
     ui.recordingNameRef.current = 'Arm test';
     ui.processSample(packet(0, 0, 7));
     ui.handleIMUNotification({ target: { value: packet(1, 255, 255, 0, 2, 0, 3) } });
@@ -156,13 +200,13 @@ test('serial EOF saves a single row and the next session starts empty', async ()
         ui.isDeviceConnectedRef.current = true;
         const input = [{ value: [0xc7, 0x7c, sample, 0, sample, 1] }, { done: true }];
         ui.readerRef.current = { read: () => input.shift() };
-        render().handleRecord();
+        await render().handleRecord();
         await ui.readData();
     }
     assert.deepEqual(writes(messages).map(m => m.data), [[[5, 5]], [[6, 6]]]);
 });
 
-test('only explicitly chosen recorded channels are projected, independently of the live plot', () => {
+test('only explicitly chosen recorded channels are projected, independently of the live plot', async () => {
     const { ui, messages } = mount();
     ui.downloadRecording('Wide.csv');
     ui.downloadRecording();
@@ -177,4 +221,9 @@ test('recovery requests a distinct, clearly named download', async () => {
     ui.workerRef.current.onmessage({ data: { requestId: messages[0].requestId, blob: 'archive' } });
     await pending;
     assert.deepEqual(downloads, [['archive', 'ChordsWeb-RECOVERY-incomplete.zip']]);
+});
+test('a reserved legacy XYZ partner must be present even without an INFO profile',async()=>{
+ const {ui,messages}=mount();ui.imuCharRef.current={};await ui.handleRecord();
+ ui.processSample(packet(1,0,1));await ui.handleRecord();
+ assert.equal(messages.find(m=>m.action==='finishRecording').requirePair,true);
 });

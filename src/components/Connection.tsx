@@ -175,6 +175,8 @@ const Connection: React.FC<ConnectionProps> = ({
     const [isAllEnabledChannelSelected, setIsAllEnabledChannelSelected] = useState(false);
     const [isSelectAllDisabled, setIsSelectAllDisabled] = useState(false);
     const [recordingActive, setRecordingActive] = useState(false);
+    const [reserving, setReserving] = useState(false);
+    const reservationRef = useRef<{ cancelled: boolean } | null>(null);
     const [isFilterPopoverOpen, setIsFilterPopoverOpen] = useState(false);
     const [manuallySelected, setManuallySelected] = useState(false); // New state to track manual selection
 
@@ -328,6 +330,7 @@ const Connection: React.FC<ConnectionProps> = ({
     };
 
     const togglePause = () => {
+        if (reservationRef.current || isRecordingRef.current) return;
         const newPauseState = !isDisplay;
         setIsDisplay(newPauseState);
         onPauseChange(newPauseState); // Notify parent about the change
@@ -523,9 +526,9 @@ const Connection: React.FC<ConnectionProps> = ({
         } catch (error) {
             pending.delete(requestId);
             const detail = error instanceof Error ? error.message : String(error);
-            if (action === 'beginRecording' && (payload.files as string[]).includes(currentFileNameRef.current)) {
-                recordingBrokenRef.current = true;
-                stopRecording();
+            if (action === 'beginRecording') {
+                toast.error(`Recording could not start: ${detail}`);
+                return;
             }
             if (action === 'write') {
                 toast.error(`Recording '${payload.filename}' may be incomplete: ${detail}`);
@@ -1431,15 +1434,19 @@ const Connection: React.FC<ConnectionProps> = ({
                 setRatePending(false);
             });
             if (bleRef.current !== stream) return;
-            await controlChar.writeValue(new TextEncoder().encode(session ? `START2 ${tag}` : 'START'));
+            const startWrite = controlChar.writeValue(new TextEncoder().encode(session ? `START2 ${tag}` : 'START'));
             if (ack) {
                 let timer: ReturnType<typeof setTimeout> | undefined;
                 try {
-                    await Promise.race([ack,new Promise<never>((_,reject)=>{
-                        timer=setTimeout(()=>reject(Error('Missing CDP2 start status')),3000);
+                    await Promise.race([Promise.all([startWrite, ack]), new Promise<never>((_, reject) => {
+                        timer = setTimeout(() => {
+                            reject(Error('CDP2 startup timed out'));
+                            // A stuck write also blocks queued unsubscribe requests.
+                            if (bleRef.current === stream && server.connected) server.disconnect();
+                        }, 3000);
                     })]);
                 } finally { clearTimeout(timer); }
-            }
+            } else await startWrite;
             if (bleRef.current !== stream) return;
             markRecordingRef.current = session ? () => controlChar.writeValue(new TextEncoder().encode(`MARK ${tag}`)) : null;
             imuCharRef.current = imu;
@@ -1795,6 +1802,7 @@ const Connection: React.FC<ConnectionProps> = ({
 
     // Function to handle the recording process
     const handleRecord = async () => {
+        if (reservationRef.current) return;
         if (isRecordingRef.current) {
             if (!markRecordingRef.current) return stopRecording();
             if (markTimerRef.current !== null) return;
@@ -1812,7 +1820,29 @@ const Connection: React.FC<ConnectionProps> = ({
             try { await markRecordingRef.current(); } catch { fail(); }
 
         } else {
-            // Start a new recording session
+            // Reserve both names before showing Record or accepting any rows.
+            const reservation = { cancelled: false };
+            reservationRef.current = reservation;
+            setReserving(true);
+            lastRecordingTimeRef.current = Math.max(wallTimeMs(), lastRecordingTimeRef.current + 1);
+            const now = new Date(lastRecordingTimeRef.current);
+            const base = `ChordsWeb-${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-` +
+                `${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}-${String(now.getMilliseconds()).padStart(3, '0')}`;
+
+            const files = [`${base}.csv`];
+            if (imuCharRef.current) files.push(`${base}-Accel.csv`);
+            const reply = await requestRecording('beginRecording', {files});
+            reservationRef.current = null;
+            setReserving(false);
+            if (!reply) return;
+            if (reservation.cancelled) {
+                // Retire only our own empty reservations; no samples were accepted.
+                void requestRecording('finishRecording', {files, interrupted: false, cancelEmpty: true});
+                return;
+            }
+            currentFileNameRef.current = files[0];
+            accelFileNameRef.current = files[1] ?? '';
+            accelBufferRef.current = [];
             // Fix the saved representation at Record, independent of live DSP startup.
             recordRawRef.current = !!activeConfigRef.current || !samplingrateref.current;
             recordingConfigRef.current = activeConfigRef.current ? {...activeConfigRef.current, hostStartUTC:new Date().toISOString(),
@@ -1821,25 +1851,13 @@ const Connection: React.FC<ConnectionProps> = ({
             isRecordingRef.current = true;
             recordingRowsRef.current = [];
             recordingStartTimeRef.current = wallTimeMs();
-            // Even two starts in the same clock tick must not append to one file.
-            lastRecordingTimeRef.current = Math.max(recordingStartTimeRef.current, lastRecordingTimeRef.current + 1);
-            const now = new Date(lastRecordingTimeRef.current);
             setRecordingElapsedTime(0);
             setRecordingActive(true);
-
-            const base = `ChordsWeb-${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-` +
-                `${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}-${String(now.getMilliseconds()).padStart(3, '0')}`;
-
-            currentFileNameRef.current = `${base}.csv`;
-            // The band's accelerometer goes to its own file.
-            accelBufferRef.current = [];
-            accelFileNameRef.current = imuCharRef.current ? `${base}-Accel.csv` : "";
-            const files = [currentFileNameRef.current, accelFileNameRef.current].filter(Boolean);
-            void requestRecording('beginRecording', {files});
         }
     };
 
     const stopRecording = () => {
+        if (reservationRef.current) reservationRef.current.cancelled = true;
         if (!isRecordingRef.current) return;
         if (markTimerRef.current !== null) clearTimeout(markTimerRef.current);
         markTimerRef.current = null;
@@ -1854,7 +1872,7 @@ const Connection: React.FC<ConnectionProps> = ({
         flushRecordingRows();
         flushAccelBuffer();
         const files = [currentFileNameRef.current, accelFileNameRef.current].filter(Boolean);
-        void requestRecording('finishRecording', {files, interrupted: recordingBrokenRef.current, requirePair: !!recordingConfigRef.current?.xyz});
+        void requestRecording('finishRecording', {files, interrupted: recordingBrokenRef.current, requirePair: !!accelFileNameRef.current});
         const base = currentFileNameRef.current.replace(/\.csv$/i, "");
         currentFileNameRef.current = "";
         accelFileNameRef.current = "";
@@ -2219,7 +2237,7 @@ const Connection: React.FC<ConnectionProps> = ({
                                 <Button
                                     aria-label={`Switch view: ${current.label}`}
                                     className="flex items-center gap-1.5 rounded-lg"
-                                    disabled={isRecordingRef.current || isPauseState}
+                                    disabled={reserving || recordingActive || isPauseState}
                                 >
                                     <CurrentIcon size={17} />
                                     <span className="hidden min-[1230px]:inline">{current.label}</span>
@@ -2278,7 +2296,7 @@ const Connection: React.FC<ConnectionProps> = ({
                         <TooltipProvider>
                             <Tooltip>
                                 <TooltipTrigger asChild>
-                                    <Button className="rounded-xl rounded-l-none rounded-r-none" aria-label={isDisplay ? "Pause plot" : "Resume plot"} onClick={togglePause} disabled={isRecordingRef.current}>
+                                    <Button className="rounded-xl rounded-l-none rounded-r-none" aria-label={isDisplay ? "Pause plot" : "Resume plot"} onClick={togglePause} disabled={reserving || recordingActive}>
                                         {isDisplay ? (
                                             <Pause className="h-5 w-5" />
                                         ) : (
@@ -2321,7 +2339,8 @@ const Connection: React.FC<ConnectionProps> = ({
                                     className="rounded-xl"
                                     aria-label={recordingActive ? 'Stop recording' : 'Start recording'}
                                     onClick={handleRecord}
-                                    disabled={isPauseState}
+                                    aria-busy={reserving}
+                                    disabled={reserving || (!recordingActive && isPauseState)}
                                 >
                                     {recordingActive ? (
                                         <CircleStop />
@@ -2342,7 +2361,7 @@ const Connection: React.FC<ConnectionProps> = ({
                 )}
 
                 <RecordingsMenu
-                    recording={recordingActive}
+                    recording={recordingActive || reserving}
                     list={async () => (await requestRecording('listRecordings'))?.recordings}
                     width={async filename => (await requestRecording('recordingChannels', {filename}))?.channelCount}
                     download={downloadRecording}
@@ -2478,12 +2497,10 @@ const Connection: React.FC<ConnectionProps> = ({
                                             <Button
                                                 variant="outline"
                                                 size="sm"
+                                                aria-label="All channels: high-pass off"
+                                                aria-pressed={Object.keys(appliedHPFiltersRef.current).length === 0}
                                                 onClick={() => removeHPFFromAllChannels(Array.from({ length: maxCanvasElementCountRef.current }, (_, i) => i))}
-                                                className={`rounded-xl rounded-r-none border-0
-                                          ${Object.keys(appliedHPFiltersRef.current).length === 0
-                                                        ? "bg-red-700 hover:bg-white-500 hover:text-white text-white" // Disabled background
-                                                        : "bg-white-500" // Active background
-                                                    }`}
+                                                className="rounded-xl rounded-r-none border-0 aria-pressed:bg-red-700 aria-pressed:text-white"
                                             >
                                                 <CircleOff size={17} />
                                             </Button>
@@ -2491,12 +2508,10 @@ const Connection: React.FC<ConnectionProps> = ({
                                                 variant="outline"
                                                 size="sm"
                                                 title="High-pass filter 0.1 Hz"
+                                                aria-label="All channels: high-pass 0.1 Hz"
+                                                aria-pressed={Object.keys(appliedHPFiltersRef.current).length === maxCanvasElementCountRef.current && Object.values(appliedHPFiltersRef.current).every((value) => value === 1)}
                                                 onClick={() => applyHPFToAllChannels(Array.from({ length: maxCanvasElementCountRef.current }, (_, i) => i), 1)}
-                                                className={`rounded-xl rounded-l-none border-0 whitespace-nowrap
-                                          ${Object.keys(appliedHPFiltersRef.current).length === maxCanvasElementCountRef.current && Object.values(appliedHPFiltersRef.current).every((value) => value === 1)
-                                                        ? "bg-green-700 hover:bg-white-500 text-white hover:text-white" // Disabled background
-                                                        : "bg-white-500" // Active background
-                                                    }`}
+                                                className="rounded-xl rounded-l-none border-0 whitespace-nowrap aria-pressed:bg-green-700 aria-pressed:text-white"
                                             >
                                                 HPF
                                             </Button>
@@ -2620,12 +2635,10 @@ const Connection: React.FC<ConnectionProps> = ({
                                                     <Button
                                                         variant="outline"
                                                         size="sm"
+                                                        aria-label={`Channel ${index + 1}: high-pass off`}
+                                                        aria-pressed={appliedHPFiltersRef.current[index] === undefined}
                                                         onClick={() => removeHPFilter(index)}
-                                                        className={`rounded-xl rounded-r-none border-0
-                                                        ${appliedHPFiltersRef.current[index] === undefined
-                                                                ? "bg-red-700 hover:bg-white-500 hover:text-white text-white" // Disabled background
-                                                                : "bg-white-500" // Active background
-                                                            }`}
+                                                        className="rounded-xl rounded-r-none border-0 aria-pressed:bg-red-700 aria-pressed:text-white"
                                                     >
                                                         <CircleOff size={17} />
                                                     </Button>
@@ -2633,12 +2646,10 @@ const Connection: React.FC<ConnectionProps> = ({
                                                         variant="outline"
                                                         size="sm"
                                                         title="High-pass filter 0.1 Hz"
+                                                        aria-label={`Channel ${index + 1}: high-pass 0.1 Hz`}
+                                                        aria-pressed={appliedHPFiltersRef.current[index] === 1}
                                                         onClick={() => handleHPFSelection(index, 1)}
-                                                        className={`rounded-xl rounded-l-none border-0 whitespace-nowrap
-                                                        ${appliedHPFiltersRef.current[index] === 1
-                                                                ? "bg-green-700 hover:bg-white-500 text-white hover:text-white" // Disabled background
-                                                                : "bg-white-500" // Active background
-                                                            }`}
+                                                        className="rounded-xl rounded-l-none border-0 whitespace-nowrap aria-pressed:bg-green-700 aria-pressed:text-white"
                                                     >
                                                         HPF
                                                     </Button>
@@ -2739,12 +2750,10 @@ const Connection: React.FC<ConnectionProps> = ({
                                             <Button
                                                 variant="outline"
                                                 size="sm"
+                                                aria-label="All channels: high-pass off"
+                                                aria-pressed={Object.keys(appliedHPFiltersRef.current).length === 0}
                                                 onClick={() => removeHPFFromAllChannels(Array.from({ length: maxCanvasElementCountRef.current }, (_, i) => i))}
-                                                className={`rounded-xl rounded-r-none border-0
-                                          ${Object.keys(appliedHPFiltersRef.current).length === 0
-                                                        ? "bg-red-700 hover:bg-white-500 hover:text-white text-white" // Disabled background
-                                                        : "bg-white-500" // Active background
-                                                    }`}
+                                                className="rounded-xl rounded-r-none border-0 aria-pressed:bg-red-700 aria-pressed:text-white"
                                             >
                                                 <CircleOff size={17} />
                                             </Button>
@@ -2752,12 +2761,10 @@ const Connection: React.FC<ConnectionProps> = ({
                                                 variant="outline"
                                                 size="sm"
                                                 title="High-pass filter 0.1 Hz"
+                                                aria-label="All channels: high-pass 0.1 Hz"
+                                                aria-pressed={Object.keys(appliedHPFiltersRef.current).length === maxCanvasElementCountRef.current && Object.values(appliedHPFiltersRef.current).every((value) => value === 1)}
                                                 onClick={() => applyHPFToAllChannels(Array.from({ length: maxCanvasElementCountRef.current }, (_, i) => i), 1)}
-                                                className={`rounded-xl rounded-l-none border-0 whitespace-nowrap
-                                          ${Object.keys(appliedHPFiltersRef.current).length === maxCanvasElementCountRef.current && Object.values(appliedHPFiltersRef.current).every((value) => value === 1)
-                                                        ? "bg-green-700 hover:bg-white-500 text-white hover:text-white" // Disabled background
-                                                        : "bg-white-500" // Active background
-                                                    }`}
+                                                className="rounded-xl rounded-l-none border-0 whitespace-nowrap aria-pressed:bg-green-700 aria-pressed:text-white"
                                             >
                                                 HPF
                                             </Button>
@@ -2843,12 +2850,10 @@ const Connection: React.FC<ConnectionProps> = ({
                                                     <Button
                                                         variant="outline"
                                                         size="sm"
+                                                        aria-label={`Channel ${index + 1}: high-pass off`}
+                                                        aria-pressed={appliedHPFiltersRef.current[index] === undefined}
                                                         onClick={() => removeHPFilter(index)}
-                                                        className={`rounded-xl rounded-r-none border-0
-                                                        ${appliedHPFiltersRef.current[index] === undefined
-                                                                ? "bg-red-700 hover:bg-white-500 hover:text-white text-white" // Disabled background
-                                                                : "bg-white-500" // Active background
-                                                            }`}
+                                                        className="rounded-xl rounded-r-none border-0 aria-pressed:bg-red-700 aria-pressed:text-white"
                                                     >
                                                         <CircleOff size={17} />
                                                     </Button>
@@ -2856,12 +2861,10 @@ const Connection: React.FC<ConnectionProps> = ({
                                                         variant="outline"
                                                         size="sm"
                                                         title="High-pass filter 0.1 Hz"
+                                                        aria-label={`Channel ${index + 1}: high-pass 0.1 Hz`}
+                                                        aria-pressed={appliedHPFiltersRef.current[index] === 1}
                                                         onClick={() => handleHPFSelection(index, 1)}
-                                                        className={`rounded-xl rounded-l-none border-0 whitespace-nowrap
-                                                        ${appliedHPFiltersRef.current[index] === 1
-                                                                ? "bg-green-700 hover:bg-white-500 text-white hover:text-white" // Disabled background
-                                                                : "bg-white-500" // Active background
-                                                            }`}
+                                                        className="rounded-xl rounded-l-none border-0 whitespace-nowrap aria-pressed:bg-green-700 aria-pressed:text-white"
                                                     >
                                                         HPF
                                                     </Button>

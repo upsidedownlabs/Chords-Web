@@ -44,11 +44,18 @@ export class BleNotifications {
         // GATT operations must run serially. One failure must not skip the rest.
         for (const char of this.listeners.keys()) {
             if (!this.server.connected) break;
+            let timer: ReturnType<typeof setTimeout> | undefined;
             try {
-                await char.stopNotifications();
+                // A stuck START write can block the whole GATT queue. Do not
+                // hold the connection lock indefinitely when leaving the page.
+                const stopped = await Promise.race([
+                    char.stopNotifications().then(() => true),
+                    new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), 750); }),
+                ]);
+                if (!stopped) break;
             } catch {
                 // Disconnect below also shuts down any remaining subscriptions.
-            }
+            } finally { clearTimeout(timer); }
         }
         this.listeners.clear();
         if (this.server.connected) this.server.disconnect();
