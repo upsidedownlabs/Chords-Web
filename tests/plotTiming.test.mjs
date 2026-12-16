@@ -193,6 +193,23 @@ test("wrap is continuous; duplicate/backward counts mark breaks, not 255 phantom
     assert.deepEqual(out, [255, 0, NaN, 0, NaN, 250]);
 });
 
+for (const flags of [1, 4]) {
+    test(`no-motion Sweep breaks on Band flag ${flags} when 256 lost rows look contiguous`, () => {
+        const sweep = new Sweep(4, []);
+        const out = [];
+        const push = (seq, flags) => sweep.push(
+            Object.assign([seq % 256, seq], { deviceTime: { seq, flags } }),
+            [1], () => null, (_, row) => out.push(row[0]));
+        push(0, flags); // no leading gap before the first sample
+        push(257, flags);
+        push(258, 2); // estimated timing alone is continuous
+        assert.deepEqual(out, [0, NaN, 257, 258]);
+        assert.deepEqual(sweep.at(1, 1), [NaN]);
+        push(261, flags);
+        assert.deepEqual(out.slice(4), [NaN, NaN, 261]); // preserve forward counter gaps
+    });
+}
+
 test("only five complete windows survive; resume inserts a break, not paused samples", () => {
     const ready = Array(6).fill(true);
     const sweep = new Sweep(2, ready);

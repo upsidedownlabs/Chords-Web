@@ -9,7 +9,7 @@ const readLine = line => Array.from({ length: line.webglNumPoints }, (_, i) => l
 
 // Drive the components' lifecycle deterministically, with actual WebGL plot
 // objects and a recording graphics context in place of the browser's GPU.
-function mount(name, props) {
+function mount(name, props, imports = {}) {
     const nodes = new Map();
     const effects = [];
     const hooks = [];
@@ -62,7 +62,7 @@ function mount(name, props) {
         if (old && deps?.every((value, i) => Object.is(value, old.deps?.[i]))) return;
         effects.push(() => {
             old?.cleanup?.();
-            hooks[slot] = { deps, cleanup: run() };
+            hooks[slot] = { deps, run, cleanup: run() };
         });
     }
 
@@ -76,7 +76,11 @@ function mount(name, props) {
             return (...args) => hooks[slot](...args);
         },
         useRef: current => hooks[index++] ??= { current },
-        useState: value => [value, noop],
+        useState(value) {
+            const state = hooks[index++] ??= { value };
+            return [state.value, next => { state.value = next; }];
+        },
+        useCallback: fn => fn,
         useImperativeHandle: (target, create) => effect(() => { target.current = create(); }),
     };
     const jsx = (type, attributes, key) => ({ type, attributes, key });
@@ -105,12 +109,15 @@ function mount(name, props) {
         './Colors': load('src/components/Colors.ts', {}),
         './plotTiming': require('./plotTiming.cjs'),
         './bandTimeline': load('src/components/bandTimeline.ts', {}),
+        './displayPacer': load('src/components/displayPacer.ts', {}),
+        ...imports,
     }).default;
 
     function attach(node) {
         if (Array.isArray(node)) return node.forEach(attach);
         const attributes = node?.attributes;
         if (!attributes) return;
+        if (typeof node.type === 'function') return node.type(attributes);
         if (attributes.ref) {
             const previous = nodes.get(attributes.ref);
             if (previous?.key !== node.key || !previous) {
@@ -129,10 +136,15 @@ function mount(name, props) {
             attach(Component({ ...props, ...nextProps }, ref));
             effects.splice(0).forEach(run => run());
         },
-        drawFrame() {
+        replayMountEffects() {
+            const mounted = hooks.filter(hook => hook.run);
+            mounted.forEach(hook => hook.cleanup?.());
+            mounted.forEach(hook => { hook.cleanup = hook.run(); });
+        },
+        drawFrame(time) {
             const pending = [...frames.values()];
             frames.clear();
-            pending.forEach(draw => draw());
+            pending.forEach(draw => draw(time));
         },
         resize(nextWidth, windowEvent = false) {
             width = nextWidth;
@@ -147,6 +159,70 @@ const canvasProps = overrides => ({
     currentSnapshot: 0, selectedChannels: [1], currentSamplingRate: 4,
     timeBase: 1, Zoom: 1, isDisplay: true, ...overrides,
 });
+
+test('paired startup rows survive mount effect replay and are drawn once', () => {
+    const ui = mount('Canvas', canvasProps({ accelEnabled: true, bandMotionRate: 100, currentSamplingRate: 500 }));
+    ui.render();
+    ui.ref.current.updateData([0, 0.25], 100);
+    ui.ref.current.updateAccel([[0, 8192, 0, 0]], 100);
+    ui.replayMountEffects();
+    ui.ref.current.updateData([1, 0.5], 102);
+    ui.ref.current.updateAccel([[1, 16384, 0, 0]], 110);
+    ui.drawFrame(350);
+    const [signal, motion] = ui.plots.slice(-2);
+    assert.deepEqual(signal.drawn[0], [0.25, 0.5]);
+    assert.deepEqual(motion.drawn[0], [0.25, 0.5]);
+});
+
+function mountDataPass(view) {
+    let controls;
+    const imports = Object.fromEntries(['Canvas', 'Steps', 'Navbar', 'FFT', 'ECG', 'RepForge', 'Connection']
+        .map(name => [`./${name}`, props => {
+            if (name === 'Connection') controls = props;
+            if (props.ref) props.ref.current = view(props);
+        }]));
+    const ui = mount('DataPass', {}, imports);
+    ui.render();
+    return { ui, get controls() { return controls; } };
+}
+
+test('startup replay contains only nonempty motion batches in arrival order', () => {
+    const replay = [];
+    const app = mountDataPass(() => ({
+        updateData: row => replay.push(row),
+        updateAccel: rows => replay.push(rows),
+    }));
+    const c = app.controls;
+    const rows = [[0, 8192, 0, 0]];
+    c.accelstream([]);
+    c.datastream([0, 0.5]);
+    c.accelstream([]);
+    c.accelstream(rows);
+    c.setCurrentSamplingRate(500);
+    c.Connection(true);
+    app.ui.render();
+    assert.deepEqual(replay, [[0, 0.5], rows]);
+});
+
+for (const name of ['FFT', 'ECG', 'RepForge']) {
+    test(`${name} receives a pause interruption between paced rows across a full counter cycle`, () => {
+        const events = [];
+        const app = mountDataPass(({ pauseRef }) => ({
+            updateData: row => events.push(pauseRef.current ? row : 'paused'),
+        }));
+        app.controls.setCurrentSamplingRate(500);
+        app.controls[name](true);
+        app.ui.render();
+        const c = app.controls;
+        c.datastream([255, 10]);
+        c.datastream([0, 11]); // still waiting for a frame when pause is pressed
+        c.onPauseChange(false);
+        for (let i = 1; i <= 256; i++) c.datastream([i % 256, i]);
+        c.onPauseChange(true);
+        c.datastream([1, 12]);
+        assert.deepEqual(events, [[255, 10], [0, 11], 'paused', [1, 12]]);
+    });
+}
 
 test('paired Band rewind and resize retain each stream’s own vertex count and values', () => {
     const props = canvasProps({ accelEnabled: true, bandMotionRate: 100, currentSamplingRate: 500 });

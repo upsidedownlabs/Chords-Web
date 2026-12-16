@@ -76,21 +76,28 @@ async function run() {
         const band = await page.evaluate(async () => {
             const c = window.controls;
             c.setCurrentSamplingRate(500); c.setRatePending(false); c.setBandMotionRate(100);
+            // Both packets arrive before START commits the StrictMode Canvas.
+            for (let i = 0; i < 20; i++) c.datastream([i, i / 32], performance.now(), 20, i === 19);
+            c.accelstream(Array.from({ length: 5 }, (_, i) => [i, i * 4096, 0, 0]));
             c.Accel(true); c.Connection(true);
             await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-            for (let i=0;i<20;i++) c.datastream([i,0.25],performance.now(),20,i===19);
-            c.accelstream(Array.from({length:5},(_,i)=>[i,16384,0,0]));
-            await new Promise(r=>setTimeout(r,350));
-            return ['canvas1','imu'].map(k=>window.tracePlots[k].linesData[0].webglNumPoints);
+            await new Promise(r => setTimeout(r, 350));
+            return ['canvas1', 'imu'].map(k => {
+                const line = window.tracePlots[k].linesData[0];
+                return Array.from({ length: line.webglNumPoints }, (_, i) => line.getY(i));
+            });
         });
-        assert.deepEqual(band,[20,5]);
+        assert.deepEqual(band, [
+            Array.from({ length: 20 }, (_, i) => i / 32),
+            Array.from({ length: 5 }, (_, i) => i / 8),
+        ]);
         const grids = await page.evaluate(() => Array.from(document.querySelectorAll('canvas')).map(c=>{
             const container=c.id?c.parentElement.parentElement:c.parentElement;
             return Array.from(container.firstElementChild.children).filter(l=>l.style.left).map(l=>[l.style.left,l.style.opacity]);
         }));
         assert.ok(grids[0].length>0);
         assert.deepEqual(grids.at(-1),grids[0], 'ACCEL and EMG must use the same time divisions and contrast');
-        console.log('PASS: Band uses separate EMG and XYZ vertices');
+        console.log('PASS: StrictMode retains queued Band EMG and XYZ vertices');
         await page.evaluate(() => { stop(); controls.setBandMotionRate(0); });
         await page.evaluate(() => {
             const proto = window.primarySweep.prototype;

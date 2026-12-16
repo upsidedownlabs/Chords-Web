@@ -261,11 +261,13 @@ export class Sweep {
         this.interrupted = this.previous !== undefined;
     }
 
-    push(data: number[], channels: number[], nextAccel: () => number[] | null,
+    push(data: number[] & { deviceTime?: { flags: number } }, channels: number[], nextAccel: () => number[] | null,
          draw: (position: number, row: number[]) => void) {
         // Signal packets use a uint8 sample counter. A repeat or backward jump
         // is ambiguous: break the line rather than infer nearly a full cycle.
         const delta = this.previous === undefined ? 1 : (data[0] - this.previous + 256) % 256;
+        // A discontinuity (1) or overflow (4) can hide a whole uint8 cycle.
+        if (delta === 1 && ((data.deviceTime?.flags ?? 0) & 5)) this.interrupt();
         this.previous = data[0];
         const gaps = !this.interrupted && delta > 0 && delta < 128 ? delta - 1 : 1;
         for (let i = 0; i <= gaps; i++) {

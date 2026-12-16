@@ -118,31 +118,32 @@ const Canvas = forwardRef(
         const sweep = useRef<Sweep | null>(null);
         const timeline = useRef<BandTimeline | null>(null);
         const paired = accelEnabled && bandMotionRate > 0 && currentSamplingRate > 0 && !ratePending;
-        useLayoutEffect(() => {
-            timeline.current = paired ? new BandTimeline(currentSamplingRate, bandMotionRate) : null;
-        }, [paired, currentSamplingRate, bandMotionRate]);
-        useLayoutEffect(() => {
-            if (timeline.current) timeline.current.buffered = bufferedBand;
-        }, [paired, currentSamplingRate, bandMotionRate, bufferedBand]);
         // The connection supplies the cold-start scale, cached hint or measured
         // rate. Pending means keep every row, not reset the scale to 125.
         const points = Math.max(2, Math.round(currentSamplingRate * timeBase));
         const channelKey = selectedChannels.join(",");
         const widestBleWindow = Math.max(points, Math.round(1000 * timeBase));
 
-        const source = useRef({ channelKey, snapShotRef, accelEnabled, bandMotionRate });
+        const source = useRef({ channelKey, snapShotRef, accelEnabled, bandMotionRate, currentSamplingRate });
         useLayoutEffect(() => {
             // Strict Mode can replay mount effects after the parent has already
             // delivered startup rows. Only reset when the source really changes.
             const last = source.current;
+            if (!paired) timeline.current = null;
+            else if (!timeline.current || last.currentSamplingRate !== currentSamplingRate || last.bandMotionRate !== bandMotionRate) {
+                timeline.current = new BandTimeline(currentSamplingRate, bandMotionRate);
+            }
             if (!sweep.current || last.channelKey !== channelKey || last.snapShotRef !== snapShotRef) {
                 sweep.current = new Sweep(points, snapShotRef.current, ratePending);
             } else {
                 sweep.current.reframe(points, ratePending);
             }
             if (last.accelEnabled !== accelEnabled || last.bandMotionRate !== bandMotionRate) accelClock.current = new AccelClock(bandMotionRate);
-            source.current = { channelKey, snapShotRef, accelEnabled, bandMotionRate };
-        }, [points, ratePending, channelKey, snapShotRef, accelEnabled, bandMotionRate]);
+            source.current = { channelKey, snapShotRef, accelEnabled, bandMotionRate, currentSamplingRate };
+        }, [points, ratePending, channelKey, snapShotRef, accelEnabled, bandMotionRate, currentSamplingRate, paired]);
+        useLayoutEffect(() => {
+            if (timeline.current) timeline.current.buffered = bufferedBand;
+        }, [paired, currentSamplingRate, bandMotionRate, bufferedBand]);
 
         const writePoint = (position: number, row?: number[]) => {
             plots.current.forEach(({ line }, i) => line.setY(position, row?.[i] ?? NaN));

@@ -46,9 +46,13 @@ const DataPass = () => {
     catch (error) { console.warn('Plot update failed:', error); }
   }, []);
   const handlePauseChange = (newPauseState: boolean) => {
-    if (!newPauseState && pauseRef.current) pacer.current.flush(paint);
+    const pausing = pauseRef.current && !newPauseState;
+    if (pausing) pacer.current.flush(paint);
     pacer.current.reset();
     pauseRef.current = newPauseState;
+    // Secondary views treat an update while paused as a counter interruption.
+    // Send it once, after the last paced row and before dropping paused rows.
+    if (pausing && !isConnected && (FFTConnected || ECGConnected || RepForgeConnected)) paint([]);
   };
   const snapShotRef = useRef<boolean[]>(Array(6).fill(false));
   // Notifications can precede the START acknowledgement and React commit.
@@ -91,6 +95,7 @@ const DataPass = () => {
     return () => { cancelAnimationFrame(frame); clock.reset(); };
   }, [isConnected, FFTConnected, ECGConnected, RepForgeConnected, advanceFrame]);
   const accelstream = useCallback((rows: ImuRow[]) => {
+    if (!rows.length) return;
     if (canvasRef.current) canvasRef.current.updateAccel?.(rows);
     else enqueue({ motion: rows, arrival: performance.now() });
   }, [enqueue]);
