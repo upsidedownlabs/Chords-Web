@@ -3,6 +3,17 @@ import assert from 'node:assert/strict';
 import timing from './plotTiming.cjs';
 const { AccelClock } = timing;
 
+test('INFO Band distinguishes wrap from missing rows between notifications', () => {
+    const clock = new AccelClock(100);
+    clock.receive([[255,1,0,0]],0);
+    clock.receive([[0,2,0,0]],10);
+    clock.receive([[2,3,0,0]],30);
+    const values = Array.from({length: 20},()=>clock.tick(500)?.[0]);
+    assert.ok(values[0] && values[5]);
+    assert.equal(values[10], undefined);
+    assert.ok(values[15]);
+});
+
 for (const imu of [101.25, 99]) {
     test(`${imu} Hz motion stays continuous and bounded over three minutes`, () => {
         const clock = new AccelClock();

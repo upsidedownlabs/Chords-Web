@@ -480,7 +480,7 @@ const RepForge = forwardRef(
                 const canvas = canvasRef.current;
                 const container = containerRef.current;
                 if (!canvas || !container) return;
-                if (entries.length === 0 || entries.some((e) => isNaN(e.value))) return;
+                if (entries.length === 0) return;
 
                 container.style.display = 'block';
                 const { width: cssW, height: cssH } = container.getBoundingClientRect();
@@ -802,7 +802,7 @@ const RepForge = forwardRef(
                         frozenRef.current = null;
                     }
 
-                    const missing = counter.current.advance(data[0]);
+                    const missing = counter.current.advance(data[0], data);
                     if (missing) {
                         envelopeFilters.current = selectedChannelsRef.current.map(() => new EnvelopeFilter(envelopeSize));
                         powerBuffer.current = selectedChannelsRef.current.map(() => []);
@@ -871,11 +871,11 @@ const RepForge = forwardRef(
         const leftPanelWidthPercent = 100 - rightPanelWidthPercent;
 
         return (
-            <div className="flex flex-row flex-1 overflow-auto relative">
+            <div className="stream-split flex flex-row flex-1 overflow-auto relative">
                 {/* Left Panel: raw EMG + envelope */}
                 <main
                     style={{ width: `${leftPanelWidthPercent}%` }}
-                    className="m-3 relative flex bg-highlight rounded-2xl"
+                    className="stream-surface relative flex"
                 >
                     <div
                         ref={canvasContainerRef}
@@ -890,7 +890,7 @@ const RepForge = forwardRef(
                 {/* Right Panel: band power bar chart */}
                 <main
                     style={{ width: `${rightPanelWidthPercent}%` }}
-                    className="m-3 relative flex overflow-hidden"
+                    className="stream-surface relative flex overflow-hidden"
                 >
                     <div
                         ref={containerRef}

@@ -112,7 +112,12 @@ const bundle = buildSync({ bundle: true, write: false, stdin: {
                 const read = () => [479,480,499,0,29,30,49].map(i=>lines[0].getY(i));
                 const live = read();
                 const envelope = lines[1] && [479,480,29,30].map(i=>lines[1].getY(i));
+                const labels=[];
+                const oldText=CanvasRenderingContext2D.prototype.fillText;
+                CanvasRenderingContext2D.prototype.fillText=function(text,...args){labels.push(text);return oldText.call(this,text,...args)};
                 pause(); render(name,1,500); await frames();
+                CanvasRenderingContext2D.prototype.fillText=oldText;
+                if(name==='RepForge'&&!labels.includes('--')) throw Error('Stale bar: missing unavailable label');
                 sample([550%256,551]); await frames();
                 const previous = read();
                 render(name,0,500); await frames();

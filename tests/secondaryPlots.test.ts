@@ -36,3 +36,8 @@ test('FFT emits at the first full window and averages ten frames per second, inc
         frames.forEach((n, i) => assert.equal(n, spectrum.size + Math.ceil(i * Math.max(rate, 10) / 10)));
     }
 });
+test('a timed gap spanning a whole counter cycle breaks analysis history',()=>{
+ const c=new SecondaryCounter();c.advance(5);
+ assert.equal(c.advance(6,Object.assign([6,10],{deviceTime:{flags:3}})),1);
+ assert.equal(c.advance(7,[7,10]),0);
+});

@@ -104,6 +104,7 @@ function mount(name, props) {
         'webgl-plot': { ...require('webgl-plot'), WebglPlot: Plot },
         './Colors': load('src/components/Colors.ts', {}),
         './plotTiming': require('./plotTiming.cjs'),
+        './bandTimeline': load('src/components/bandTimeline.ts', {}),
     }).default;
 
     function attach(node) {
@@ -145,6 +146,27 @@ const canvasProps = overrides => ({
     pauseRef: { current: true }, snapShotRef: { current: Array(6).fill(false) },
     currentSnapshot: 0, selectedChannels: [1], currentSamplingRate: 4,
     timeBase: 1, Zoom: 1, isDisplay: true, ...overrides,
+});
+
+test('paired Band rewind and resize retain each stream’s own vertex count and values', () => {
+    const props = canvasProps({ accelEnabled: true, bandMotionRate: 100, currentSamplingRate: 500 });
+    const ui = mount('Canvas', props);
+    ui.render();
+    for (let i=0;i<600;i++) ui.ref.current.updateData([i%256, i], 2*(i+1), 1, true);
+    for (let i=0;i<120;i++) ui.ref.current.updateAccel([[i, i, 0, 0]], 10*(i+1));
+    props.pauseRef.current = false;
+    ui.render({isDisplay:false});
+    ui.render({isDisplay:false, currentSnapshot:1});
+    const [emg,xyz] = ui.plots;
+    assert.equal(emg.drawn[0].length,500);
+    assert.equal(xyz.drawn[0].length,100);
+    assert.equal(emg.drawn[0][499],499);
+    assert.equal(xyz.drawn[0][99],99/32768);
+    const before = xyz.drawn;
+    ui.resize(700,true);
+    assert.deepEqual(xyz.drawn,before);
+    ui.render({isDisplay:false,currentSnapshot:1}, 'dark');
+    assert.deepEqual(ui.plots.at(-1).drawn,before);
 });
 
 test('Canvas redraws a paused rewind when maximize layout goes through zero size', () => {

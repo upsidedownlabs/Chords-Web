@@ -20,6 +20,10 @@ export class AccelClock {
     private signalRate = 0;
     private rate = 100;
     private pace = 100;
+    private previous?: number;
+    constructor(private readonly configuredHz = 0) {
+        if (configuredHz) this.rate = this.pace = configuredHz;
+    }
     private buffered = false;
     private lastUnderrun?: number;
     private firstWindow = true;
@@ -36,12 +40,15 @@ export class AccelClock {
     private longestPeriods = 0;
 
     receive(rows: ImuRow[], now: number) {
-        // Counters are local to a notification. Count forward gaps as
-        // elapsed time, but only break the trace for ambiguous jumps.
+        // The INFO Band uses a continuous counter. Legacy senders may restart
+        // at zero for each notification, so only bridge known Band packets.
+        if (this.lastArrival !== undefined && now - this.lastArrival > 1000) this.previous = undefined;
         const batch: (number[] | null)[] = [];
         let periods = rows.length;
         rows.forEach(([counter, x, y, z], i) => {
-            const delta = i ? (counter - rows[i - 1][0] + 256) % 256 : 1;
+            const previous = i ? rows[i - 1][0] : this.configuredHz ? this.previous : undefined;
+            const delta = previous === undefined ? 1 : (counter - previous + 256) % 256;
+            this.previous = counter;
             const forward = delta > 0 && delta < 128;
             const gaps = forward ? delta - 1 : 1;
             if (forward) periods += gaps;
@@ -97,7 +104,7 @@ export class AccelClock {
             // Use the nominal band only for startup and ODR change detection;
             // rounding the settled playback rate creates unbounded drift.
             const consistent = rest > 0 && nearestRate(other) === nominal && measured >= 0.95 * other;
-            if (consistent || nominal > nearestRate(this.rate)) {
+            if ((!this.configuredHz || nominal === this.configuredHz) && (consistent || nominal > nearestRate(this.rate))) {
                 if (nominal !== nearestRate(this.rate)) {
                     this.lastUnderrun = undefined;
                     this.buffered = false;
@@ -108,7 +115,7 @@ export class AccelClock {
                         this.remaining = 0;
                     }
                 }
-                // No counter spans notifications: sparse packets give a
+                // Legacy counters may restart per packet; sparse packets give a
                 // lower bound, not evidence of fractional clock drift.
                 this.rate = elapsed < 1000 || this.sparseWindow ? nominal : measured;
                 if (this.rate !== nominal) this.buffered = true;

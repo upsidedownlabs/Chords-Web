@@ -23,6 +23,8 @@ function mount(storage = new Map(), { serial, scheduleTimeout = setTimeout } = {
     const compile = code => ts.transpileModule(code, { fileName: 'Connection.tsx', compilerOptions: {
         jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
     } }).outputText;
+    const info = {};
+    new Function('exports', compile(readFileSync('src/components/bandInfo.ts', 'utf8')))(info);
     const ble = {};
     new Function('exports', compile(readFileSync('src/components/bleNotifications.ts', 'utf8')))(ble);
     const clock = { time: 0, now() { return this.time; } };
@@ -59,6 +61,11 @@ function mount(storage = new Map(), { serial, scheduleTimeout = setTimeout } = {
         disconnect() { this.connected = false; },
         async getPrimaryService() { return this; },
         async getCharacteristic(uuid) {
+            if (uuid === info.SESSION_UUID) throw new DOMException('v0.1','NotFoundError');
+            if (uuid === info.INFO_UUID) {
+                if (!device.info) throw new DOMException('legacy', 'NotFoundError');
+                return { readValue: async () => new DataView(Uint8Array.from(Buffer.from(device.info, 'hex')).buffer) };
+            }
             if (device.lite && uuid === ui.IMU_CHAR_UUID) throw new DOMException('no IMU', 'NotFoundError');
             if (uuid === ui.DATA_CHAR_UUID) return data;
             if (uuid === ui.CONTROL_CHAR_UUID) return { writeValue: () => emit() };
@@ -68,12 +75,12 @@ function mount(storage = new Map(), { serial, scheduleTimeout = setTimeout } = {
     const device = { id: 'test-id', name: 'NPG', gatt: server };
     const bluetooth = { picks: 0, async requestDevice() { this.picks++; return device; } };
     const mod = {};
-    const code = compile(body + `return { connectBLE, disconnect, reconnectAfterFlash, isLoading, isfftLoading, bleRef, IMU_CHAR_UUID, DATA_CHAR_UUID, CONTROL_CHAR_UUID, formatPortInfo,
+    const code = compile(body + `return { isBand, streamWarning, handlecustomTimeInputSet, connectBLE, disconnect, reconnectAfterFlash, isLoading, isfftLoading, bleRef, IMU_CHAR_UUID, DATA_CHAR_UUID, CONTROL_CHAR_UUID, formatPortInfo,
         appliedEXGFiltersRef, appliedHPFiltersRef, appliedFiltersRef, removeHPFFromAllChannels,
         readData, readerRef, isDeviceConnectedRef, maxCanvasElementCountRef }; }; export default Connection;`);
     const nav = { bluetooth, serial };
     new Function('exports', 'require', 'navigator', 'Worker', 'setInterval', 'performance', 'setTimeout', code)(mod,
-        id => id === './bleNotifications' ? ble : id === './bleRate' ? rate : mocks, nav,
+        id => id === './bandInfo' ? info : id === './bleNotifications' ? ble : id === './bleRate' ? rate : mocks, nav,
         class { postMessage() {} addEventListener() {} }, fn => { timers.push(fn); }, clock, scheduleTimeout);
     const resets = [];
     const render = () => { stateIndex = 0; effects.length = 0; return mod.default(new Proxy({ selectedChannels: [1], datastream: row => rows.push(row),
@@ -85,8 +92,30 @@ function mount(storage = new Map(), { serial, scheduleTimeout = setTimeout } = {
         const { isLoading, isfftLoading } = render();
         return { serial: isLoading, ble: isfftLoading };
     };
-    return { ui, bluetooth, server, device, unmount, clock, emit, rates, pending, errors, rows, timers, nav, loading, resets };
+    return { ui, render, bluetooth, server, device, unmount, clock, emit, rates, pending, errors, rows, timers, nav, loading, resets };
 }
+
+test('Band INFO overrides name and cached rate before START, and resists throughput changes', async () => {
+    const { ui, device, pending, rates, clock, emit } = mount();
+    device.info = '4348010102000100f40164000c020700070091ca';
+    device.name = 'NPG-6CH';
+    await ui.connectBLE();
+    assert.equal(ui.maxCanvasElementCountRef.current, 3);
+    assert.deepEqual(rates,[500]);
+    assert.deepEqual(pending,[false]);
+    for(let i=1;i<=200;i++){clock.time=i*40;emit(10);}
+    assert.deepEqual(rates,[500]);
+    await ui.disconnect();
+});
+
+test('invalid Band descriptor closes GATT before START', async () => {
+    const { ui, device, server, rows, errors } = mount();
+    device.info='0000';
+    await ui.connectBLE();
+    assert.equal(server.connected,false);
+    assert.equal(rows.length,0);
+    assert.equal(errors.length,1);
+});
 
 test('pending display rows are cleared before the first notification and after disconnect', async () => {
     const { ui, resets, rows } = mount();
@@ -289,4 +318,19 @@ test('blocked storage and missing IDs do not break acquisition or share a cache'
         if (storage instanceof Map) assert.equal(storage.size, 0);
         await ui.disconnect();
     }
+});
+test('Band without motion keeps its Band controls and preset',async()=>{
+    const {ui,device,render}=mount();device.info='4348010002000100f40100000c023f003f00aec3';await ui.connectBLE();
+    assert.equal(render().isBand,true);
+    assert.deepEqual(Object.values(ui.appliedEXGFiltersRef.current),[4,4,4,4,4,4]);
+    await ui.disconnect();
+});
+test('empty custom stop time on blur is not a second invalid submission',()=>{
+    const {ui,errors}=mount();ui.handlecustomTimeInputSet();assert.deepEqual(errors,[]);
+});
+test('a temporary delivery warning clears when nominal throughput returns',async()=>{
+    const {ui,device,render,clock,emit,timers}=mount();device.info='4348010002000100f40100000c0207000700b8e6';await ui.connectBLE();
+    clock.time=2000;emit(800);timers.at(-1)();assert.match(render().streamWarning,/unexpected rate/);
+    clock.time=4000;emit(1000);timers.at(-1)();assert.equal(render().streamWarning,'');
+    await ui.disconnect();
 });

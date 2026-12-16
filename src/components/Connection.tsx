@@ -4,6 +4,7 @@ import React, { useState, useRef, useCallback, useEffect } from "react";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { EXGFilter, Notch, HighPassFilter, isFilterAvailable } from './filters';
+import { INFO_UUID, readBandInfo, SESSION_UUID, sessionCharacteristic, BandSession, type BandTime, Delivery } from './bandInfo';
 import { BleNotifications } from './bleNotifications';
 import { cachedBleRate, createSignalMonitor, rememberBleRate } from './bleRate';
 import { MAX_REPFORGE_CHANNELS } from './RepForge';
@@ -17,9 +18,6 @@ import {
     CircleStop,
     CircleX,
     Infinity,
-    Trash2,
-    Download,
-    FileArchive,
     Pause,
     Play,
     CircleOff,
@@ -47,6 +45,7 @@ import {
 
 import { BoardsList, boardProfile, sameUsbPort } from "./boards";
 import FirmwareUpdateDialog from "./FirmwareUpdateDialog";
+import RecordingsMenu, { type RecordingEntry } from "./RecordingsMenu";
 import { toast } from "@/lib/toast";
 import { saveAs } from "file-saver";
 import {
@@ -56,7 +55,6 @@ import {
     TooltipTrigger,
 } from "./ui/tooltip";
 import { BitSelection } from "./DataPass";
-import { Separator } from "./ui/separator";
 import {
     Popover,
     PopoverContent,
@@ -65,7 +63,7 @@ import {
 
 interface ConnectionProps {
     onPauseChange: (pause: boolean) => void; // Callback to pass pause state to parent
-    datastream: (data: number[]) => void;
+    datastream: (data: number[], arrival?: number, batch?: number, last?: boolean) => void;
     resetPendingPlot: () => void;
     Connection: (isDeviceConnected: boolean) => void;
     FFT: (isDeviceConnected: boolean) => void;
@@ -94,6 +92,8 @@ interface ConnectionProps {
     Zoom: number;
     snapShotRef: React.RefObject<boolean[]>;
     accelstream?: (rows: ImuRow[]) => void; // NPG Lite Band accelerometer samples (raw int16)
+    setBandMotionRate: (hz: number) => void;
+    setBufferedBand?: (enabled: boolean) => void;
     Accel?: (isAvailable: boolean) => void; // whether the connected device streams accelerometer data
 }
 
@@ -106,6 +106,9 @@ const VIEWS: { id: ViewId; label: string; description: string; icon: React.Compo
     { id: 'ecg', label: 'ECG Visualizer', description: 'Heart rate with R-peaks', icon: Heart },
 ];
 
+// Event handlers use wall time for filenames and monotonic time for delivery.
+const wallTimeMs = () => Date.now();
+const arrivalTimeMs = () => performance.now();
 const MAX_RECORDING_MS = 24 * 60 * 60 * 1000; // recordings stop after 24 h at the latest
 
 // Web Bluetooth can reuse the same GATT server even across component remounts.
@@ -142,6 +145,7 @@ const Connection: React.FC<ConnectionProps> = ({
     setCurrentSamplingRate,
     accelstream,
     Accel,
+    setBandMotionRate, setBufferedBand,
 }) => {
 
     // States and Refs for Connection & Recording
@@ -170,21 +174,20 @@ const Connection: React.FC<ConnectionProps> = ({
     const [isEndTimePopoverOpen, setIsEndTimePopoverOpen] = useState(false);
     const [isAllEnabledChannelSelected, setIsAllEnabledChannelSelected] = useState(false);
     const [isSelectAllDisabled, setIsSelectAllDisabled] = useState(false);
-    const [isRecordButtonDisabled, setIsRecordButtonDisabled] = useState(false);
+    const [recordingActive, setRecordingActive] = useState(false);
     const [isFilterPopoverOpen, setIsFilterPopoverOpen] = useState(false);
     const [manuallySelected, setManuallySelected] = useState(false); // New state to track manual selection
 
     // Data States
     const [detectedBits, setDetectedBits] = useState<BitSelection | null>(null); // State to store the detected bits
     const detectedBitsRef = React.useRef<BitSelection>(10);
-    const [datasets, setDatasets] = useState<any[]>([]);
     const [recordingElapsedTime, setRecordingElapsedTime] = useState<number>(0); // State to store the recording duration
     const [customTimeInput, setCustomTimeInput] = useState<string>(""); // State to store the custom stop time input
     const [leftArrowClickCount, setLeftArrowClickCount] = useState(0); // Track how many times the left arrow is clicked
     const [selectedBitsValue, setSelectedBitsValue] = useState<BitSelection>(10);
     const existingRecordRef = useRef<any | undefined>(undefined);
     const devicenameref = useRef<string>("");
-    const [deviceReady, setDeviceReady] = useState(false);
+
     const samplingrateref = useRef<number>(0);
     const [isPauseState, setIsPauseState] = useState(false);
     // UI Themes & Modes
@@ -234,7 +237,7 @@ const Connection: React.FC<ConnectionProps> = ({
     // button; applied to the files when the recording stops.
     const [recordingName, setRecordingName] = useState<string>("");
     const recordingNameRef = useRef<string>("");
-    const initialSelectedChannelsRef = useRef<any[]>([1]);
+
 
     // Buffer Management
 
@@ -265,6 +268,9 @@ const Connection: React.FC<ConnectionProps> = ({
     // Add these refs and states with your other useRef declarations
     const deviceConfigRef = useRef<DeviceConfig>(defaultConfig);
 
+    const [stall, setStall] = useState('');
+    const [interruption, setInterruption] = useState('');
+    const [streamWarning, setStreamWarning] = useState('');
     const [batteryLevel, setBatteryLevel] = useState<number | null>(null); // Battery level percentage for UI
     const [deviceConfig, setDeviceConfig] = useState<DeviceConfig>(defaultConfig);
     const disconnectIntervalRef = useRef<NodeJS.Timeout | null>(null);
@@ -345,42 +351,6 @@ const Connection: React.FC<ConnectionProps> = ({
             SetCurrentSnapshot((prevSnapshot) => prevSnapshot + 1); // Use functional update
         }
     };
-
-    useEffect(() => {
-        if (!deviceReady || !devicenameref.current || maxCanvasElementCountRef.current === undefined) return;
-
-        const enabledChannels = Array.from({ length: maxCanvasElementCountRef.current }, (_, i) => i + 1);
-
-        // Retrieve saved devices from localStorage
-        const savedPorts = JSON.parse(localStorage.getItem("savedDevices") || "[]");
-
-        let initialSelectedChannelsRefs: number[] = []; // Default to channel 1
-
-
-        // Ensure port info is available
-        const portInfo = portRef.current?.getInfo();
-        if (portInfo) {
-            const deviceIndex = savedPorts.findIndex(
-                (saved: SavedDevice) =>
-                    saved.deviceName === devicenameref.current && sameUsbPort(saved, portInfo)
-            );
-
-            if (deviceIndex !== -1) {
-                // Load saved channels from localStorage
-                const savedChannels = savedPorts[deviceIndex]?.selectedChannels || [];
-                initialSelectedChannelsRefs = savedChannels.length > 0 ? savedChannels : enabledChannels;
-            }
-        }
-
-        setSelectedChannels(initialSelectedChannelsRefs);
-
-        // Determine "Select All" state
-        const allSelected = initialSelectedChannelsRefs.length === enabledChannels.length;
-        setIsAllEnabledChannelSelected(allSelected);
-        setIsSelectAllDisabled(initialSelectedChannelsRefs.length === enabledChannels.length - 1);
-
-    }, [deviceReady, maxCanvasElementCountRef.current, portRef.current]);
-
 
     useEffect(() => {
         const enabledChannels = Array.from({ length: getMaxSelectableChannels() }, (_, i) => i + 1);
@@ -518,7 +488,7 @@ const Connection: React.FC<ConnectionProps> = ({
     };
     const workerRef = useRef<Worker | null>(null);
     const nextRequestRef = useRef(0);
-    type RecordingReply = { error?: string; blob?: Blob; allData?: string[] };
+    type RecordingReply = { error?: string; blob?: Blob; recordings?: RecordingEntry[]; channelCount?: number };
     const pendingRef = useRef(new Map<number, (reply: RecordingReply) => void>());
 
     // A single worker queues writes, rename, list and downloads. A later click
@@ -553,9 +523,14 @@ const Connection: React.FC<ConnectionProps> = ({
         } catch (error) {
             pending.delete(requestId);
             const detail = error instanceof Error ? error.message : String(error);
+            if (action === 'beginRecording' && (payload.files as string[]).includes(currentFileNameRef.current)) {
+                recordingBrokenRef.current = true;
+                stopRecording();
+            }
             if (action === 'write') {
                 toast.error(`Recording '${payload.filename}' may be incomplete: ${detail}`);
                 if (payload.filename === currentFileNameRef.current || payload.filename === accelFileNameRef.current) {
+                    recordingBrokenRef.current = true;
                     stopRecording();
                 }
             } else {
@@ -576,17 +551,21 @@ const Connection: React.FC<ConnectionProps> = ({
         const filename = currentFileNameRef.current;
         if (!data.length || !filename) return;
         recordingRowsRef.current = [];
-        void requestRecording('write', { data, filename, rawADC: recordRawRef.current });
+        const timing = signalTimesRef.current.length ? signalTimesRef.current : undefined;
+        signalTimesRef.current = [];
+        void requestRecording('write', { data, filename, timing, rawADC: recordRawRef.current, acquisition:recordingConfigRef.current });
     };
 
     const recordRow = (row: number[]) => {
         recordingRowsRef.current.push(row);
         if (recordingRowsRef.current.length >= MAX_BUFFER_SIZE) flushRecordingRows();
         // Stop synchronously, not inside a deferred React state updater.
-        const elapsed = Date.now() - recordingStartTimeRef.current;
+        const elapsed = wallTimeMs() - recordingStartTimeRef.current;
         if (elapsed >= (endTimeRef.current ?? MAX_RECORDING_MS)) {
+            if (markTimerRef.current !== null) return;
             if (endTimeRef.current === null) toast.warning("Recording stopped: the maximum recording time is 24 hours.");
-            stopRecording();
+            if (markRecordingRef.current) void handleRecord();
+            else stopRecording();
         } else {
             setRecordingElapsedTime(elapsed);
         }
@@ -594,12 +573,23 @@ const Connection: React.FC<ConnectionProps> = ({
 
     const displayErrorRef = useRef(false);
     const recordRawRef = useRef(false);
-    const deliverSignal = (row: number[], raw?: number[]) => {
+    const activeConfigRef = useRef<Record<string, unknown> | null>(null);
+    const recordingConfigRef = useRef<Record<string, unknown> | undefined>(undefined);
+    const recordingBrokenRef = useRef(false);
+    const markRecordingRef = useRef<null | (() => Promise<void>)>(null);
+    const markTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const signalTimesRef = useRef<number[][]>([]);
+    const motionTimesRef = useRef<number[][]>([]);
+    const recordGap = () => {
+        if (isRecordingRef.current) recordingBrokenRef.current = true;
+        setStreamWarning('Missing or invalid samples. Check the recording for gaps.');
+    };
+    const deliverSignal = (row: number[], raw?: number[], arrival?: number, batch?: number, last?: boolean) => {
         // Save all channels before routing to the current view. A lost graphics
         // context must not abort a serial read or the rest of a BLE batch.
         if (isRecordingRef.current) recordRow(raw ?? row.slice());
         try {
-            datastream(row);
+            datastream(row, arrival, batch, last);
             displayErrorRef.current = false;
         } catch (error) {
             if (!displayErrorRef.current) {
@@ -615,19 +605,16 @@ const Connection: React.FC<ConnectionProps> = ({
         const filename = accelFileNameRef.current;
         if (rows.length === 0 || !filename) return;
         accelBufferRef.current = [];
-        void requestRecording('write', { data: rows, filename, columns: ACCEL_COLUMNS });
+        const timing = motionTimesRef.current.length ? motionTimesRef.current : undefined;
+        motionTimesRef.current = [];
+        void requestRecording('write', { data: rows, filename, timing, columns: ACCEL_COLUMNS, acquisition:recordingConfigRef.current });
     };
 
     // Keep letters, digits, "-" and "_"; spaces become "_".
     const sanitizeRecordingName = (name: string) =>
         name.trim().replace(/\s+/g, "_").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 50);
 
-    const refreshDatasets = async () => {
-        const reply = await requestRecording('getFileCountFromIndexedDB');
-        if (reply?.allData) setDatasets(reply.allData);
-    };
-
-    const downloadRecording = async (filename?: string, mode: 'all' | 'selection' | 'recovery' = 'all') => {
+    const downloadRecording = async (filename?: string, mode: 'all' | 'selection' | 'recovery' = 'all', channels?: number[]) => {
         if (isRecordingRef.current) {
             toast.warning("Stop recording before downloading files.");
             return;
@@ -640,25 +627,29 @@ const Connection: React.FC<ConnectionProps> = ({
             }
             return;
         }
-        const channels = FFTDeviceConnected || ECGDeviceConnected ? [selectedChannel] : selectedChannels;
+        if (mode === 'selection' && (!channels?.length || !filename)) return false;
         const reply = await requestRecording(filename ? 'saveDataByFilename' : 'saveAsZip', {
             filename, selectedChannels: mode === 'selection' ? channels : undefined,
         });
         if (reply?.blob) {
-            saveAs(reply.blob, filename ?? 'ChordsWeb.zip');
-            toast.success("File downloaded successfully.");
+            const output = mode === 'selection' && filename && channels
+                ? filename.replace(/\.csv$/i, `-CH${channels.join('-')}.csv`)
+                : filename ?? 'ChordsWeb.zip';
+            saveAs(reply.blob, output);
+            toast.success("Download started.");
+            return true;
         }
     };
 
     const deleteRecording = async (filename?: string) => {
         if (isRecordingRef.current) {
             toast.warning("Stop recording before deleting files.");
-            return;
+            return false;
         }
         if (await requestRecording(filename ? 'deleteFile' : 'deleteAll', { filename })) {
-            setDatasets(prev => filename ? prev.filter(file => file !== filename) : []);
-            toast.success(filename ? `File '${filename}' deleted successfully.` : 'All files deleted successfully.');
+            return true;
         }
+        return false;
     };
 
     const handlecustomTimeInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -667,7 +658,7 @@ const Connection: React.FC<ConnectionProps> = ({
     };
 
     const handlecustomTimeInputSet = () => {
-        // Parse and validate the custom time input
+        if (!customTimeInput.trim()) return; // Enter already applied and cleared the field.
         const time = parseInt(customTimeInput, 10);
 
         if (time > 0) {
@@ -760,6 +751,7 @@ const Connection: React.FC<ConnectionProps> = ({
     const connectToDevice = async (knownPort?: SerialPort) => {
         if (!mountedRef.current || bleConnecting || bleClosing || bleRef.current) return;
         try {
+            activeConfigRef.current = null;
             if (portRef.current && portRef.current.readable) {
                 await disconnectDevice();
             }
@@ -805,6 +797,7 @@ const Connection: React.FC<ConnectionProps> = ({
                 await port.open({ baudRate });
             }
 
+            portRef.current = port; // Own the port before acquiring either lock.
             if (port.readable) {
                 const reader = port.readable.getReader();
                 readerRef.current = reader;
@@ -883,6 +876,7 @@ const Connection: React.FC<ConnectionProps> = ({
                         readerRef.current = null;
                         writerRef.current?.releaseLock();
                         writerRef.current = null;
+                        portRef.current = null;
                         await port.close().catch(() => { });
                         if (!BoardsList.some(b => b.field_pid === usbProductId)) {
                             toast.message('Unrecognized board. Check the Chords firmware before reconnecting.');
@@ -899,19 +893,21 @@ const Connection: React.FC<ConnectionProps> = ({
 
                     const extractedName = board.chords_id;
                     devicenameref.current = extractedName;
-                    const saved = savedPorts.find((entry: SavedDevice) =>
-                        entry.deviceName === extractedName && sameUsbPort(entry, currentPortInfo));
-                    if (saved) {
-                        setSelectedChannels(saved.selectedChannels || [1]);
-                    } else if (currentPortInfo.usbVendorId !== undefined && currentPortInfo.usbProductId !== undefined) {
-                        savedPorts.push({
-                            deviceName: extractedName,
-                            usbVendorId: currentPortInfo.usbVendorId,
-                            usbProductId: currentPortInfo.usbProductId,
-                            baudRate,
-                            serialTimeout,
-                            selectedChannels,
-                        });
+                    // Do not auto-open a port on PID alone. Migrate only after WHORU
+                    // confirmed a unique matching legacy preference for this board.
+                    const matches = (entry: SavedDevice) => entry.deviceName === extractedName;
+                    let saved: SavedDevice | undefined = savedPorts.find((entry: SavedDevice) =>
+                        matches(entry) && sameUsbPort(entry, currentPortInfo));
+                    if (!saved && currentPortInfo.usbVendorId !== undefined && currentPortInfo.usbProductId !== undefined) {
+                        const older = savedPorts.filter((entry: SavedDevice) => matches(entry) &&
+                            entry.usbVendorId == null && entry.usbProductId === currentPortInfo.usbProductId);
+                        if (older.length === 1) {
+                            saved = older[0] as SavedDevice;
+                            saved.usbVendorId = currentPortInfo.usbVendorId;
+                        } else {
+                            savedPorts.push({deviceName: extractedName, usbVendorId: currentPortInfo.usbVendorId,
+                                usbProductId: currentPortInfo.usbProductId, baudRate, serialTimeout, selectedChannels: [1]});
+                        }
                         localStorage.setItem('savedDevices', JSON.stringify(savedPorts));
                     }
 
@@ -922,8 +918,9 @@ const Connection: React.FC<ConnectionProps> = ({
                         maxCanvasElementCountRef.current = channelCount; // Ensure the new device’s channel count is applied
                     }
 
-                    const allSelected = initialSelectedChannelsRef.current.length == channelCount;
-                    setIsAllEnabledChannelSelected(!allSelected);
+                    const valid = Array.isArray(saved?.selectedChannels) ? saved.selectedChannels.filter(
+                        n => Number.isInteger(n) && n > 0 && n <= (channelCount ?? 0)) : [];
+                    setSelectedChannels(valid.length ? [...new Set(valid)] : [1]);
 
                     baudRate = extractedBaudRate ?? baudRate;
                     serialTimeout = extractedSerialTimeout ?? serialTimeout;
@@ -958,7 +955,7 @@ const Connection: React.FC<ConnectionProps> = ({
             }
             setIsSerial(true);
 
-            setSelectedChannels(initialSelectedChannelsRef.current);
+
             FFT(false);
             RepForge(false);
             ECG(false);
@@ -973,7 +970,6 @@ const Connection: React.FC<ConnectionProps> = ({
             isDeviceConnectedRef.current = true;
             portRef.current = port;
 
-            void refreshDatasets();
             resetPendingPlot();
             readData();
 
@@ -998,8 +994,8 @@ const Connection: React.FC<ConnectionProps> = ({
         setIsLoading(true);
         try {
             await new Promise((r) => setTimeout(r, 1500));
-            const deadline = Date.now() + 15000;
-            while (Date.now() < deadline) {
+            const deadline = wallTimeMs() + 15000;
+            while (wallTimeMs() < deadline) {
                 const ports = await navigator.serial.getPorts();
                 const flashedPort = ports.find((p) => pid == null || p.getInfo().usbProductId === pid);
                 if (flashedPort) {
@@ -1052,10 +1048,9 @@ const Connection: React.FC<ConnectionProps> = ({
                 }
 
                 // Close port
-                if (portRef.current.readable) {
-                    await portRef.current.close();
-                }
+                const openPort = portRef.current;
                 portRef.current = null;
+                await openPort.close();
                 setIsDeviceConnected(false); // Update connection state
                 setFFTDeviceConnected(false);
                 setRepForgeDeviceConnected(false);
@@ -1121,7 +1116,7 @@ const Connection: React.FC<ConnectionProps> = ({
     //         EXGFiltersRef.current.forEach(filter => filter.setbits("12", 500));
     //     }
     // }, [maxCanvasElementCountRef.current]);
-    const processSample = useCallback((dataView: DataView): void => {
+    const processSample = (dataView: DataView, arrival?: number, batch?: number, last?: boolean, timing?:BandTime): void => {
         const config = deviceConfigRef.current;
 
         if (dataView.byteLength !== config.sampleLength) {
@@ -1134,7 +1129,7 @@ const Connection: React.FC<ConnectionProps> = ({
         if (lastBleCounter.current !== null) {
             const expected = (lastBleCounter.current + 1) % 256;
             if (sampleCounter !== expected) {
-                console.log(`Missing sample: expected ${expected}, got ${sampleCounter}`);
+                if (activeConfigRef.current) recordGap();
             }
         }
         lastBleCounter.current = sampleCounter;
@@ -1142,10 +1137,10 @@ const Connection: React.FC<ConnectionProps> = ({
         const raw = isRecordingRef.current && recordRawRef.current ? [sampleCounter] : undefined;
 
         for (let channel = 0; channel < config.maxChannels; channel++) {
-            const sample = dataView.getInt16(1 + (channel * 2), false);
+            const sample = dataView.getUint16(1 + (channel * 2), false);
             raw?.push(sample);
             // Match the 12-bit EXG bypass scale before DSP has a measured rate.
-            // The recording path above keeps the original signed ADC counts.
+            // Keep pre-filter device ADC counts independent of display scaling.
             channelData.push(!samplingrateref.current ? sample / 2048 :
                 notchFiltersRef.current[channel].process(
                     EXGFiltersRef.current[channel].process(
@@ -1157,10 +1152,12 @@ const Connection: React.FC<ConnectionProps> = ({
             );
         }
 
-        deliverSignal(channelData, raw);
-    }, [
-        canvasElementCountRef.current, selectedChannels, timeBase
-    ]);
+        if (timing) {
+            Object.assign(channelData, {deviceTime:timing});
+            if (isRecordingRef.current) signalTimesRef.current.push([timing.seq,timing.us,timing.flags]);
+        }
+        deliverSignal(channelData, raw, arrival, batch, last);
+    };
     function handleNotification(event: Event, sample: (counter: number) => void): number {
         const target = event.target as BluetoothRemoteGATTCharacteristicExtended;
         if (!target.value) {
@@ -1172,9 +1169,12 @@ const Connection: React.FC<ConnectionProps> = ({
 
         // accept any whole number of samples.
         if (value.byteLength > 0 && value.byteLength % config.sampleLength === 0) {
+            const arrival = arrivalTimeMs();
+            const batch = value.byteLength / config.sampleLength;
             for (let i = 0; i < value.byteLength; i += config.sampleLength) {
                 sample(value.getUint8(i));
-                processSample(new DataView(value.buffer, value.byteOffset + i, config.sampleLength));
+                processSample(new DataView(value.buffer, value.byteOffset + i, config.sampleLength),
+                    arrival, batch, i + config.sampleLength === value.byteLength);
             }
             return value.byteLength / config.sampleLength;
         }
@@ -1263,27 +1263,61 @@ const Connection: React.FC<ConnectionProps> = ({
             const service = await server.getPrimaryService(SERVICE_UUID);
             const controlChar = await service.getCharacteristic(CONTROL_CHAR_UUID);
             const dataChar = await service.getCharacteristic(DATA_CHAR_UUID);
-            const imu = await stream.subscribeIMU(
-                () => service.getCharacteristic(IMU_CHAR_UUID), handleIMUNotification
+            const info = await readBandInfo(() => service.getCharacteristic(INFO_UUID));
+            if (bleRef.current !== stream) return;
+            let signalRows = 0, motionRows = 0, windowStart: number | undefined;
+            // Absence or an explicit low-MTU reply selects the older path;
+            // a failed read must not start a second or ambiguous stream.
+            const enhanced = info ? await sessionCharacteristic(() => service.getCharacteristic(SESSION_UUID)) : null;
+            if (bleRef.current !== stream) return;
+            const tag = enhanced ? 1 + crypto.getRandomValues(new Uint8Array(1))[0] % 255 : 0;
+            const session = info && enhanced ? new BandSession(tag, info.channels, info.signal, info.xyz) : null;
+            activeConfigRef.current = info ? {...info, protocol: session ? '0.2-pilot' : '0.1',
+                tag:session?.tag, bits:12, revision:1, encoding:'unsigned BE', transport:'BLE',
+                timing: session ? 'device microseconds, estimated per batch' : 'independent counters; no common clock'} : null;
+            const payload = info ? new Delivery() : null;
+            let lastMotion = arrivalTimeMs();
+            setStall('');
+            setStreamWarning('');
+            setBufferedBand?.(!!session);
+            setInterruption('');
+            const imu = info?.xyz === 0 ? null : enhanced ?? await stream.subscribeIMU(
+                () => service.getCharacteristic(IMU_CHAR_UUID), event => {
+                    if (bleRef.current !== stream) return;
+                    const view = (event.target as BluetoothRemoteGATTCharacteristicExtended).value;
+                    if (view) {
+                        if (payload?.receive('motion', view, 7)) recordGap();
+                        if (view.byteLength && view.byteLength % 7 === 0) {
+                            motionRows += view.byteLength / 7;
+                            lastMotion = arrivalTimeMs();
+                        }
+                    }
+                    handleIMUNotification(event);
+                }
             );
             if (bleRef.current !== stream) return;
             // Leave the previous channel configuration intact if IMU setup fails.
-            updateDeviceConfiguration(device.name || "");
+            if (info?.xyz && !imu) throw Error('Band reports motion but its characteristic is missing');
+            updateDeviceConfiguration(info ? `NPG-Lite-Band-${info.channels}CH` : device.name || "");
 
             // IMPORTANT: Wait for state updates to complete
-            await new Promise(resolve => setTimeout(resolve, 100));
+            if (!info) await new Promise(resolve => setTimeout(resolve, 100));
             if (bleRef.current !== stream) return;
 
             // Initialize filters with new channel count - use the updated value
             const channelCount = deviceConfigRef.current.maxChannels;
             console.log("Initializing filters for", channelCount, "channels");
 
-            resetSessionFilters(channelCount, imu !== null);
-            const initialRate = cachedBleRate(device.id);
+            // A validated Band is still a Band when its optional IMU is absent.
+            const bandProfile = !!info || imu !== null;
+            resetSessionFilters(channelCount, bandProfile);
+            const initialRate = info?.signal ?? cachedBleRate(device.id);
+            setBandMotionRate(info?.xyz ?? 0);
+            if (info) setupBleFilters(channelCount, info.signal);
             // The device hint and early estimates are display scales only.
-            samplingrateref.current = 0;
+            samplingrateref.current = info?.signal ?? 0;
             setCurrentSamplingRate(initialRate);
-            setRatePending(true);
+            setRatePending(!info);
             lastBleCounter.current = null;
 
             // Try to get battery characteristic if device supports it
@@ -1314,21 +1348,81 @@ const Connection: React.FC<ConnectionProps> = ({
             if (bleRef.current !== stream) return;
             // Always validate the hint afresh. Start timing with actual data,
             // not GATT setup or the completion of the START write.
-            let lastData = performance.now();
+            let lastData = lastMotion;
             let displayRate = initialRate;
             const monitor = createSignalMonitor(undefined, rate => {
-                if (Math.abs(rate - initialRate) > initialRate * 0.05) {
+                if (!info && Math.abs(rate - initialRate) > initialRate * 0.05) {
                     displayRate = rate;
                     setCurrentSamplingRate(rate);
                 }
             });
-            await stream.subscribe(dataChar, event => {
+            let ack: Promise<void> | undefined;
+            let lastStatus = lastMotion;
+            if (enhanced && session && info) {
+                let ready!: () => void;
+                ack = new Promise<void>(resolve => { ready = resolve; });
+                await stream.subscribe(enhanced, event => {
+                    if (bleRef.current !== stream) return;
+                    const data = (event.target as BluetoothRemoteGATTCharacteristicExtended).value;
+                    if (!data) return;
+                    try {
+                        const packet = session.decode(data);
+                        if (!packet) return;
+                        const now = arrivalTimeMs();
+                        if (packet.gap) recordGap();
+                        if (packet.type === 3) {
+                            lastStatus = now;
+                            if (packet.marker && markTimerRef.current !== null) stopRecording();
+                            ready();
+                            if(session.ended) { setInterruption('The Band stopped streaming.'); void disconnect(); }
+                            return;
+                        }
+                        if (packet.type === 1) {
+                            if (packet.gap) setupBleFilters(channelCount,info.signal);
+                            const n = packet.rows.length;
+                            for (let i=0; i<n; ++i) {
+                                const row = packet.rows[i];
+                                const view = new DataView(new ArrayBuffer(1 + row.values.length*2));
+                                view.setUint8(0,row.seq & 255);
+                                row.values.forEach((value,j)=>view.setUint16(1+2*j,value));
+                                processSample(view,now,n,i===n-1,row);
+                            }
+                            lastData = now;
+                            if (windowStart === undefined) windowStart = now;
+                            else signalRows += n;
+                        } else {
+                            const rows: ImuRow[] = packet.rows.map(row => {
+                                const [x,y,z] = row.values;
+                                return Object.assign([row.seq & 255,x,y,z] as ImuRow,{deviceTime:row});
+                            });
+                            if (isRecordingRef.current && accelFileNameRef.current) {
+                                for (const row of packet.rows) {
+                                    motionTimesRef.current.push([row.seq,row.us,row.flags]);
+                                    accelBufferRef.current.push([row.seq & 255,...row.values]);
+                                }
+                                if (accelBufferRef.current.length >= ACCEL_FLUSH_SIZE) flushAccelBuffer();
+                            }
+                            lastMotion = now; motionRows += rows.length;
+                            accelstream?.(rows);
+                        }
+                    } catch { recordGap(); }
+                });
+            } else await stream.subscribe(dataChar, event => {
                 if (bleRef.current !== stream) return;
-                const now = performance.now();
-                if (!handleNotification(event, monitor.sample)) return;
+                const now = arrivalTimeMs();
+                const view = (event.target as BluetoothRemoteGATTCharacteristicExtended).value;
+                if (view && payload?.receive('signal', view, 1 + 2 * channelCount)) recordGap();
+                const count = handleNotification(event, monitor.sample);
+                if (!count) return;
+                if (windowStart === undefined) {
+                    windowStart = now;
+                    payload?.window(1); // align payload and rate windows
+                    motionRows = 0;
+                } else signalRows += count;
                 lastData = now;
                 const rate = monitor.finish(now);
-                if (rate === null) return;
+                // Delivery timing must never retune a device-declared acquisition clock.
+                if (info || rate === null) return;
                 setupBleFilters(channelCount, rate);
                 samplingrateref.current = rate;
                 if (rate !== displayRate) setCurrentSamplingRate(rate);
@@ -1337,8 +1431,17 @@ const Connection: React.FC<ConnectionProps> = ({
                 setRatePending(false);
             });
             if (bleRef.current !== stream) return;
-            await controlChar.writeValue(new TextEncoder().encode("START"));
+            await controlChar.writeValue(new TextEncoder().encode(session ? `START2 ${tag}` : 'START'));
+            if (ack) {
+                let timer: ReturnType<typeof setTimeout> | undefined;
+                try {
+                    await Promise.race([ack,new Promise<never>((_,reject)=>{
+                        timer=setTimeout(()=>reject(Error('Missing CDP2 start status')),3000);
+                    })]);
+                } finally { clearTimeout(timer); }
+            }
             if (bleRef.current !== stream) return;
+            markRecordingRef.current = session ? () => controlChar.writeValue(new TextEncoder().encode(`MARK ${tag}`)) : null;
             imuCharRef.current = imu;
             const hasAccel = imu !== null;
 
@@ -1354,7 +1457,6 @@ const Connection: React.FC<ConnectionProps> = ({
             setRepForgeDeviceConnected(false);
             Connection(true);
             setIsDeviceConnected(true);
-            void refreshDatasets();
             setIsDisplay(true);
             setCanvasCount(1);
             isDeviceConnectedRef.current = true;
@@ -1363,7 +1465,7 @@ const Connection: React.FC<ConnectionProps> = ({
             detectedBitsRef.current = 12;
             setSelectedChannel(1);
             Accel?.(hasAccel);
-            setIsBand(hasAccel);
+            setIsBand(bandProfile);
 
             // Clear any existing interval
             if (disconnectIntervalRef.current) {
@@ -1371,8 +1473,35 @@ const Connection: React.FC<ConnectionProps> = ({
                 disconnectIntervalRef.current = null;
             }
             disconnectIntervalRef.current = setInterval(() => {
-                if (bleRef.current === stream && (!server.connected || performance.now() - lastData >= 5000)) {
+                if (bleRef.current !== stream) return;
+                const now = arrivalTimeMs();
+                if (!server.connected || now - lastData >= 5000) {
+                    if (info) setInterruption('Band disconnected. Reconnect to start a new session. Check any recording for missing data.');
                     void disconnect();
+                    return;
+                }
+                if (info) {
+                    const warning = session && now-lastStatus > 3500 ? 'Device status delayed' :
+                        now-lastData >= 1000 ? 'Stream stalled' : info.xyz && now-lastMotion >= 1000 ? 'Motion stalled' : '';
+                    setStall(warning);
+                    if (warning && isRecordingRef.current) recordingBrokenRef.current = true;
+                }
+                // Observe traffic passively. No periodic ATT reads during streaming.
+                if (info && windowStart !== undefined && now - windowStart >= 1900) {
+                    const seconds = (now - windowStart) / 1000;
+                    const received = payload?.window(seconds);
+                    const signal = Math.round(signalRows / seconds);
+                    const motion = Math.round(motionRows / seconds);
+                    const mismatch = Math.abs(signal - info.signal) > info.signal * 0.1 ||
+                        (info.xyz && Math.abs(motion - info.xyz) > info.xyz * 0.1);
+                    const broken = received && (received.signal || received.motion || received.invalid);
+                    if (broken) setStreamWarning('Stream interrupted. Check the recording for gaps.');
+                    else {
+                        const rateMessage = 'Receiving data at an unexpected rate.';
+                        setStreamWarning(previous => previous && previous !== rateMessage ? previous : mismatch ? rateMessage : '');
+                    }
+                    signalRows = motionRows = 0;
+                    windowStart = now;
                 }
             }, 1000);
 
@@ -1402,6 +1531,11 @@ const Connection: React.FC<ConnectionProps> = ({
         const stream = bleRef.current;
         if (!stream) return bleClosing ?? undefined;
         bleRef.current = null;
+        markRecordingRef.current = null;
+        setStall('');
+        setStreamWarning('');
+        activeConfigRef.current = null;
+        setBandMotionRate(0);
         resetPendingPlot();
         setRatePending(false);
         imuCharRef.current = null;
@@ -1411,6 +1545,7 @@ const Connection: React.FC<ConnectionProps> = ({
         });
         try {
             if (mountedRef.current) setIsfftLoading(true);
+            if (isRecordingRef.current) recordingBrokenRef.current = true;
             stopRecording();
             isDeviceConnectedRef.current = false;
             setIsDeviceConnected(false); // Update connection state
@@ -1463,6 +1598,7 @@ const Connection: React.FC<ConnectionProps> = ({
         mountedRef.current = true;
         return () => {
             mountedRef.current = false;
+            recordingBrokenRef.current = true;
             stopRecording();
             if (disconnectIntervalRef.current) {
                 clearInterval(disconnectIntervalRef.current);
@@ -1608,7 +1744,7 @@ const Connection: React.FC<ConnectionProps> = ({
                     break; // Exit the loop if the stream is done
                 }
                 if (!streamData) break;
-                const now = performance.now();
+                const now = arrivalTimeMs();
                 // A Web Serial read can end anywhere, even between the two sync bytes.
                 // Only discard a candidate after its header or terminator fails.
                 for (const byte of streamData.value) buffer.push(byte);
@@ -1660,21 +1796,36 @@ const Connection: React.FC<ConnectionProps> = ({
     // Function to handle the recording process
     const handleRecord = async () => {
         if (isRecordingRef.current) {
-            // Stop the recording if it is currently active
-            stopRecording();
+            if (!markRecordingRef.current) return stopRecording();
+            if (markTimerRef.current !== null) return;
+            // Retain arrivals until the device has sent both queue tails. A lost
+            // marker or write failure never certifies a shortened recording.
+            const file = currentFileNameRef.current;
+            const fail = () => {
+                if (currentFileNameRef.current !== file || markTimerRef.current === null) return;
+                recordGap(); stopRecording();
+                // A late boundary must not close a new recording in the same session.
+                setInterruption('Recording boundary not confirmed. Reconnect the Band.');
+                void disconnect();
+            };
+            markTimerRef.current = setTimeout(fail, 6000);
+            try { await markRecordingRef.current(); } catch { fail(); }
 
         } else {
             // Start a new recording session
             // Fix the saved representation at Record, independent of live DSP startup.
-            recordRawRef.current = !samplingrateref.current;
+            recordRawRef.current = !!activeConfigRef.current || !samplingrateref.current;
+            recordingConfigRef.current = activeConfigRef.current ? {...activeConfigRef.current, hostStartUTC:new Date().toISOString(),
+                signalUnits:'device ADC counts before host filtering', motionUnits:'signed device codes'} : undefined;
+            signalTimesRef.current = []; motionTimesRef.current = []; recordingBrokenRef.current = false;
             isRecordingRef.current = true;
             recordingRowsRef.current = [];
-            recordingStartTimeRef.current = Date.now();
+            recordingStartTimeRef.current = wallTimeMs();
             // Even two starts in the same clock tick must not append to one file.
             lastRecordingTimeRef.current = Math.max(recordingStartTimeRef.current, lastRecordingTimeRef.current + 1);
             const now = new Date(lastRecordingTimeRef.current);
             setRecordingElapsedTime(0);
-            setIsRecordButtonDisabled(true);
+            setRecordingActive(true);
 
             const base = `ChordsWeb-${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-` +
                 `${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}-${String(now.getMilliseconds()).padStart(3, '0')}`;
@@ -1683,14 +1834,18 @@ const Connection: React.FC<ConnectionProps> = ({
             // The band's accelerometer goes to its own file.
             accelBufferRef.current = [];
             accelFileNameRef.current = imuCharRef.current ? `${base}-Accel.csv` : "";
+            const files = [currentFileNameRef.current, accelFileNameRef.current].filter(Boolean);
+            void requestRecording('beginRecording', {files});
         }
     };
 
     const stopRecording = () => {
         if (!isRecordingRef.current) return;
+        if (markTimerRef.current !== null) clearTimeout(markTimerRef.current);
+        markTimerRef.current = null;
         isRecordingRef.current = false;
         setRecordingElapsedTime(0);
-        setIsRecordButtonDisabled(false);
+        setRecordingActive(false);
         setIsDisplay(true);
 
         recordingStartTimeRef.current = 0;
@@ -1699,6 +1854,7 @@ const Connection: React.FC<ConnectionProps> = ({
         flushRecordingRows();
         flushAccelBuffer();
         const files = [currentFileNameRef.current, accelFileNameRef.current].filter(Boolean);
+        void requestRecording('finishRecording', {files, interrupted: recordingBrokenRef.current, requirePair: !!recordingConfigRef.current?.xyz});
         const base = currentFileNameRef.current.replace(/\.csv$/i, "");
         currentFileNameRef.current = "";
         accelFileNameRef.current = "";
@@ -1709,11 +1865,10 @@ const Connection: React.FC<ConnectionProps> = ({
         recordingNameRef.current = "";
         setRecordingName("");
 
-        // Both writes are queued before rename, and the list follows rename.
+        // Both writes are queued before rename. The menu reads on open.
         if (name && base) {
             void requestRecording('renameRecording', { base, newBase: base.replace(/^ChordsWeb/, name), files });
         }
-        void refreshDatasets();
     };
 
     // Function to format time from seconds into a "MM:SS" string format
@@ -1865,23 +2020,25 @@ const Connection: React.FC<ConnectionProps> = ({
     );
 
     return (
-        <div className="flex-none items-center justify-center pb-4 bg-g min-w-0">
+        <div data-stream-dock className="stream-surface flex-none min-w-0 p-2">
+            {!isDeviceConnected && interruption && <div role="alert" className="text-center text-xs pb-1">{interruption}</div>}
             {isDeviceConnected && (
-                <div role="status" className="text-center text-xs text-muted-foreground pb-1">
-                    {ratePending ? 'Estimating sample rate… Live filters paused.' : `${currentSamplingRate} SPS`}
-                    {isRecordingRef.current && recordRawRef.current && ' · Recording unfiltered signal.'}
-                    {bypassed && ' · Sample rate too low for a selected filter. That filter is bypassed.'}
+                <div role="status" className="text-center text-xs text-muted-foreground pb-2 empty:hidden">
+                    {[
+                        !isSerial && (stall || streamWarning),
+                        ratePending && 'Estimating sample rate… Live filters paused.',
+                        recordingActive && recordRawRef.current && 'Recording unfiltered signal.',
+                        bypassed && 'Sample rate too low for a selected filter. That filter is bypassed.',
+                    ].filter(Boolean).join(' · ')}
                 </div>
             )}
-            {/* Left-aligned section */}
-            <div className="absolute left-4 flex items-center mx-0 px-0 space-x-1">
-                {isRecordingRef.current && (
-                    <div className="flex items-center space-x-1 w-min">
-                        <button className="flex items-center justify-center px-1 py-2   select-none min-w-20 bg-primary text-destructive whitespace-nowrap rounded-xl"
-                        >
+            <div className="flex flex-wrap items-center justify-center gap-2">
+                {recordingActive && (
+                    <div className="flex flex-wrap justify-center items-center gap-2 min-w-0">
+                        <span role="timer" aria-label="Recording duration" className="flex items-center gap-2 text-sm font-medium tabular-nums px-1">
+                            <span className="h-2 w-2 rounded-full bg-red-500" />
                             {formatTime(recordingElapsedTime)}
-                        </button>
-                        <Separator orientation="vertical" className="bg-primary h-9 " />
+                        </span>
                         <div>
                             <Popover
                                 open={isEndTimePopoverOpen}
@@ -1889,8 +2046,9 @@ const Connection: React.FC<ConnectionProps> = ({
                             >
                                 <PopoverTrigger asChild>
                                     <Button
-                                        className="flex items-center justify-center px-1 py-2   select-none min-w-10  text-destructive whitespace-nowrap rounded-xl"
-                                        variant="destructive"
+                                        aria-label="Set recording end time"
+                                        className="h-9 px-2 rounded-lg tabular-nums"
+                                        variant="outline"
                                     >
                                         {endTimeRef.current === null ? (
                                             <Infinity className="h-5 w-5 text-primary" />
@@ -1958,7 +2116,7 @@ const Connection: React.FC<ConnectionProps> = ({
                                             recordingNameRef.current = e.target.value;
                                         }}
                                         onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
-                                        className="h-9 w-36 rounded-xl"
+                                        className="h-9 w-36 rounded-lg"
                                     />
                                 </TooltipTrigger>
                                 <TooltipContent>
@@ -1968,10 +2126,7 @@ const Connection: React.FC<ConnectionProps> = ({
                         </TooltipProvider>
                     </div>
                 )}
-            </div>
-
-            {/* Center-aligned buttons */}
-            <div className="flex flex-wrap gap-3 items-center justify-center min-w-0 px-4">
+            <div data-stream-tools className="flex flex-wrap gap-2 items-center justify-center min-w-0">
                 {/* Connection controls */}
                 {isDeviceConnected || isLoading || isfftLoading ? (
                     <TooltipProvider>
@@ -1979,6 +2134,7 @@ const Connection: React.FC<ConnectionProps> = ({
                             <TooltipTrigger asChild>
                                 <Button
                                     className="flex items-center gap-1 py-2 px-4 rounded-xl font-semibold"
+                                    aria-label={isDeviceConnected ? "Disconnect" : "Connecting"}
                                     onClick={() => (isDeviceConnected ? (isSerial ? disconnectDevice() : disconnect()) : undefined)}
                                     disabled={isLoading || isfftLoading || isRecordingRef.current}
                                 >
@@ -2001,7 +2157,7 @@ const Connection: React.FC<ConnectionProps> = ({
                         </Tooltip>
                     </TooltipProvider>
                 ) : (
-                    <div className="flex items-center h-10 rounded-xl overflow-hidden text-primary-foreground font-semibold">
+                    <div className="flex items-center h-9 rounded-lg overflow-hidden text-primary-foreground font-medium">
                         <div className="hidden min-[1230px]:flex items-center h-full px-3 text-sm border-r bg-primary border-primary-foreground/20">
                             Connect
                         </div>
@@ -2061,7 +2217,8 @@ const Connection: React.FC<ConnectionProps> = ({
                         <Popover open={isViewMenuOpen} onOpenChange={setIsViewMenuOpen}>
                             <PopoverTrigger asChild>
                                 <Button
-                                    className="flex items-center gap-1.5 rounded-xl"
+                                    aria-label={`Switch view: ${current.label}`}
+                                    className="flex items-center gap-1.5 rounded-lg"
                                     disabled={isRecordingRef.current || isPauseState}
                                 >
                                     <CurrentIcon size={17} />
@@ -2101,13 +2258,13 @@ const Connection: React.FC<ConnectionProps> = ({
                 })()}
                 {/* Display (Play/Pause) button with tooltip */}
                 {isDeviceConnected && (
-                    <div className="flex items-center gap-0.5 mx-0 px-0">
+                    <div className="stream-playback flex items-center gap-px rounded-lg overflow-hidden bg-border">
                         <TooltipProvider>
                             <Tooltip>
                                 <TooltipTrigger asChild>
                                     <Button
                                         className="rounded-xl rounded-r-none"
-                                        onClick={handlePrevSnapshot}
+                                        aria-label="Previous data window" onClick={handlePrevSnapshot}
                                         disabled={isDisplay || leftArrowClickCount >= enabledClicks}
                                     >
                                         <ArrowLeftToLine size={16} />
@@ -2121,7 +2278,7 @@ const Connection: React.FC<ConnectionProps> = ({
                         <TooltipProvider>
                             <Tooltip>
                                 <TooltipTrigger asChild>
-                                    <Button className="rounded-xl rounded-l-none rounded-r-none" onClick={togglePause} disabled={isRecordingRef.current}>
+                                    <Button className="rounded-xl rounded-l-none rounded-r-none" aria-label={isDisplay ? "Pause plot" : "Resume plot"} onClick={togglePause} disabled={isRecordingRef.current}>
                                         {isDisplay ? (
                                             <Pause className="h-5 w-5" />
                                         ) : (
@@ -2141,7 +2298,7 @@ const Connection: React.FC<ConnectionProps> = ({
                                 <TooltipTrigger asChild>
                                     <Button
                                         className="rounded-xl rounded-l-none"
-                                        onClick={handleNextSnapshot}
+                                        aria-label="Next data window" onClick={handleNextSnapshot}
                                         disabled={isDisplay || leftArrowClickCount == 0}
                                     >
                                         <ArrowRightToLine size={16} />
@@ -2162,10 +2319,11 @@ const Connection: React.FC<ConnectionProps> = ({
                             <TooltipTrigger asChild>
                                 <Button
                                     className="rounded-xl"
+                                    aria-label={recordingActive ? 'Stop recording' : 'Start recording'}
                                     onClick={handleRecord}
                                     disabled={isPauseState}
                                 >
-                                    {isRecordingRef.current ? (
+                                    {recordingActive ? (
                                         <CircleStop />
                                     ) : (
                                         <Circle fill="red" />
@@ -2174,7 +2332,7 @@ const Connection: React.FC<ConnectionProps> = ({
                             </TooltipTrigger>
                             <TooltipContent>
                                 <p>
-                                    {!isRecordingRef.current
+                                    {!recordingActive
                                         ? "Start Recording"
                                         : "Stop Recording"}
                                 </p>
@@ -2183,88 +2341,13 @@ const Connection: React.FC<ConnectionProps> = ({
                     </TooltipProvider>
                 )}
 
-                {/* Save/Delete data buttons with tooltip */}
-                {isDeviceConnected && (
-                    <TooltipProvider>
-                        <div className="flex">
-                            <Popover>
-                                <PopoverTrigger asChild>
-                                    <Button className="rounded-xl p-4">
-                                        <FileArchive size={16} />
-                                    </Button>
-                                </PopoverTrigger>
-                                <PopoverContent className="p-4 text-base shadow-lg rounded-xl w-full mx-4 mb-2">
-                                    <div className="space-y-4">
-                                        {/* List each file with download and delete actions. Scrolls
-                                            on its own so every recording is reachable however many
-                                            there are; the buttons below stay visible. */}
-                                        <div className="max-h-[min(60vh,24rem)] overflow-y-auto space-y-4 pr-1 [scrollbar-width:thin] [scrollbar-color:hsl(var(--muted-foreground)/0.4)_transparent] [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-muted-foreground/40 [&::-webkit-scrollbar-track]:bg-transparent">
-                                        {datasets.length > 0 ? (
-                                            datasets.map((dataset) => (
-                                                <div key={dataset} className="flex justify-between items-center">
-                                                    {/* Display the filename directly */}
-                                                    <span className=" mr-4">
-                                                        {dataset}
-                                                    </span>
-
-                                                    <div className="flex space-x-2">
-                                                        {!/-Accel(?:-\d+)?\.csv$/i.test(dataset) && (
-                                                            <Button onClick={() => downloadRecording(dataset, 'selection')} variant="outline">
-                                                                Selected channels
-                                                            </Button>
-                                                        )}
-                                                        <Button
-                                                            aria-label={`Download all columns of ${dataset}`}
-                                                            onClick={() => downloadRecording(dataset)}
-                                                            className="rounded-xl px-4"
-                                                        >
-                                                            <Download size={16} />
-                                                        </Button>
-
-                                                        {/* Delete file by filename */}
-                                                        <Button
-                                                            onClick={() => {
-                                                                deleteRecording(dataset);
-                                                            }}
-                                                            className="rounded-xl px-4"
-                                                        >
-                                                            <Trash2 size={16} />
-                                                        </Button>
-
-                                                    </div>
-                                                </div>
-                                            ))
-                                        ) : (
-                                            <p className="text-base ">No datasets available</p>
-                                        )}
-                                        </div>
-                                        <Button variant="outline" className="w-full"
-                                            onClick={() => downloadRecording(undefined, 'recovery')}>
-                                            Read-only recovery ZIP · may be incomplete
-                                        </Button>
-                                        {/* Download all as ZIP and delete all options */}
-                                        {datasets.length > 0 && (
-                                            <div className="flex justify-between mt-4">
-                                                <Button
-                                                    onClick={() => downloadRecording()}
-                                                    className="rounded-xl p-2 w-full mr-2"
-                                                >
-                                                    Download All as Zip
-                                                </Button>
-                                                <Button
-                                                    onClick={() => deleteRecording()}
-                                                    className="rounded-xl p-2 w-full"
-                                                >
-                                                    Delete All
-                                                </Button>
-                                            </div>
-                                        )}
-                                    </div>
-                                </PopoverContent>
-                            </Popover>
-                        </div>
-                    </TooltipProvider>
-                )}
+                <RecordingsMenu
+                    recording={recordingActive}
+                    list={async () => (await requestRecording('listRecordings'))?.recordings}
+                    width={async filename => (await requestRecording('recordingChannels', {filename}))?.channelCount}
+                    download={downloadRecording}
+                    remove={deleteRecording}
+                />
                 {isDeviceConnected && !FFTDeviceConnected && (
                     <Popover
                         open={isFilterPopoverOpen}
@@ -2272,7 +2355,7 @@ const Connection: React.FC<ConnectionProps> = ({
                     >
                         <PopoverTrigger asChild>
                             <Button
-                                className="flex items-center gap-1 justify-center px-3 py-2 select-none min-w-12 whitespace-nowrap rounded-xl"
+                                aria-label="Filter" className="flex items-center gap-1 justify-center px-3 py-2 select-none min-w-10 whitespace-nowrap rounded-lg"
                                 disabled={isPauseState || isRecordingRef.current}
                             >
                                 <FilterIcon size={17} className="min-[1230px]:hidden" />
@@ -2573,7 +2656,7 @@ const Connection: React.FC<ConnectionProps> = ({
                     <Popover open={isFilterPopoverOpen} onOpenChange={setIsFilterPopoverOpen}>
                         <PopoverTrigger asChild>
                             <Button
-                                className="flex items-center gap-1 justify-center px-3 py-2 select-none min-w-12 whitespace-nowrap rounded-xl"
+                                aria-label="Filter" className="flex items-center gap-1 justify-center px-3 py-2 select-none min-w-10 whitespace-nowrap rounded-lg"
                                 disabled={!isDisplay || isRecordingRef.current}
                             >
                                 <FilterIcon size={17} className="min-[1230px]:hidden" />
@@ -3017,6 +3100,7 @@ const Connection: React.FC<ConnectionProps> = ({
                         </PopoverContent>
                     </Popover>
                 )}
+            </div>
             </div>
 
             <FirmwareUpdateDialog

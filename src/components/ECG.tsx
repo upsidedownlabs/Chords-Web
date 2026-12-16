@@ -436,7 +436,7 @@ const ECG = forwardRef(
 
                     // The stream may resume before React commits snapshot zero.
                     restoreLive(line);
-                    const missing = s.counter.advance(data[0]);
+                    const missing = s.counter.advance(data[0], data);
                     if (missing) {
                         // Restart RR and filter history, not the sweep or its snapshots.
                         s.detector = new PanTompkinsDetector(s.detector.fs);
@@ -570,7 +570,7 @@ const ECG = forwardRef(
             major ? (isDark ? 0.2 : 0.4) : (isDark ? 0.05 : 0.1);
 
         return (
-            <main className="flex flex-col flex-[1_1_0%] min-h-80 bg-highlight rounded-2xl m-4 relative">
+            <main className="stream-panel flex flex-col flex-[1_1_0%] min-h-64 relative">
                 <div className="absolute inset-0 pointer-events-none">
                     {Array.from({ length: 99 }, (_, k) => k + 1).map((j) => (
                         <div key={`x${j}`} className="absolute bg-[rgb(128,128,128)]"

@@ -232,7 +232,7 @@ const FFT = forwardRef(
                         restoreFrozen();
                         frozenRef.current = null;
                     }
-                    const missing = counter.current.advance(data[0]);
+                    const missing = counter.current.advance(data[0], data);
                     if (missing) {
                         spectrum.current?.reset();
                         fftDataRef.current = [[]];
@@ -467,19 +467,19 @@ const FFT = forwardRef(
         }, [plotData]);
 
         return (
-            <div className="flex flex-col w-full h-screen overflow-hidden">
+            <div className="stream-split flex flex-col flex-1 min-h-64 overflow-hidden">
                 {/* Main plotting area with minimum height */}
                 <main
                     ref={canvasContainerRef}
-                    className="flex-1 bg-highlight rounded-2xl m-2 overflow-hidden min-h-0 "
+                    className="stream-surface flex-1 overflow-hidden min-h-0"
                 >
 
                 </main>
-                <div className="flex-1 m-2 flex flex-col md:flex-row justify-center  overflow-hidden min-h-0  "
+                <div className="stream-row flex-1 flex flex-col md:flex-row justify-center overflow-hidden min-h-0"
                 >
                     <div
                         ref={containerRef}
-                        className="flex-1 overflow-hidden min-h-0 min-w-0 rounded-2xl bg-highlight  "
+                        className="stream-surface flex-1 overflow-hidden min-h-0 min-w-0"
                     >
                         <canvas
                             ref={canvasRef}
@@ -490,8 +490,7 @@ const FFT = forwardRef(
                         className="
       relative        
       flex-1 flex flex-col 
-     ml-3 overflow-hidden min-h-0 min-w-0 
-     bg-highlight rounded-2xl
+     stream-surface overflow-hidden min-h-0 min-w-0
     "
                     >
                          {/* Tabs centred, fullscreen button in its own column on the

@@ -10,6 +10,7 @@ import { BitSelection } from "./DataPass";
 import { WebglPlot, ColorRGBA, WebglLine, WebglSquare } from "webgl-plot";
 import { lightThemeColors, darkThemeColors, accelThemeColors } from "./Colors";
 
+import { BandTimeline, type BandPoint } from "./bandTimeline";
 import { Sweep, AccelClock, ACCEL_DISPLAY_RANGE_G, type ImuRow } from "./plotTiming";
 
 interface CanvasProps {
@@ -25,6 +26,8 @@ interface CanvasProps {
     Zoom: number;
     currentSnapshot: number;
     snapShotRef: React.MutableRefObject<boolean[]>;
+    bandMotionRate?: number;
+    bufferedBand?: boolean;
     accelEnabled?: boolean; // show the accelerometer panel (NPG Lite Band)
 }
 
@@ -49,6 +52,39 @@ function fitLine(line: WebglLine, points: number) {
     line.offsetX = -1;
 }
 
+// Render each acquired vertex at its timestamp. A separator breaks the line
+// at a counter gap or wrap; no missing point is replaced by a held reading.
+function paintTrack(line: WebglLine, live: BandPoint[], old: BandPoint[],
+    from: number, span: number, channel: number, divisor = 1) {
+    let n = 0;
+    line.scaleX = 2 / span;
+    line.offsetX = -1;
+    const add = (x: number, y: number) => {
+        if (n >= line.numPoints) {
+            const grown = new Float32Array(line.xy.length * 2);
+            grown.set(line.xy);
+            line.xy = grown;
+            line.numPoints = grown.length / 2;
+        }
+        line.setX(n, x);
+        line.setY(n++, y);
+    };
+    const segment = (rows: BandPoint[], origin: number) => {
+        for (let i = 0; i < rows.length; i++) {
+            const point = rows[i];
+            const x = point.time - origin;
+            if (point.gap && i) add(x, NaN);
+            add(x, point.row[channel] / divisor);
+        }
+    };
+    segment(live, from);
+    const head = n ? n - 1 : undefined;
+    if (n && old.length) add(0, NaN);
+    segment(old, from - span);
+    line.webglNumPoints = n;
+    return head;
+}
+
 const Canvas = forwardRef(
     (
         {
@@ -63,6 +99,7 @@ const Canvas = forwardRef(
             currentSnapshot,
             snapShotRef,
             accelEnabled = false,
+            bandMotionRate = 0, bufferedBand = false,
         }: CanvasProps,
         ref
     ) => {
@@ -77,15 +114,23 @@ const Canvas = forwardRef(
         const plots = useRef<SignalPlot[]>([]);
         const accelPlot = useRef<PlotCanvas | null>(null);
         const accelLinesRef = useRef<WebglLine[]>([]);
-        const accelClock = useRef(new AccelClock());
+        const accelClock = useRef(new AccelClock(bandMotionRate));
         const sweep = useRef<Sweep | null>(null);
+        const timeline = useRef<BandTimeline | null>(null);
+        const paired = accelEnabled && bandMotionRate > 0 && currentSamplingRate > 0 && !ratePending;
+        useLayoutEffect(() => {
+            timeline.current = paired ? new BandTimeline(currentSamplingRate, bandMotionRate) : null;
+        }, [paired, currentSamplingRate, bandMotionRate]);
+        useLayoutEffect(() => {
+            if (timeline.current) timeline.current.buffered = bufferedBand;
+        }, [paired, currentSamplingRate, bandMotionRate, bufferedBand]);
         // The connection supplies the cold-start scale, cached hint or measured
         // rate. Pending means keep every row, not reset the scale to 125.
         const points = Math.max(2, Math.round(currentSamplingRate * timeBase));
         const channelKey = selectedChannels.join(",");
         const widestBleWindow = Math.max(points, Math.round(1000 * timeBase));
 
-        const source = useRef({ channelKey, snapShotRef, accelEnabled });
+        const source = useRef({ channelKey, snapShotRef, accelEnabled, bandMotionRate });
         useLayoutEffect(() => {
             // Strict Mode can replay mount effects after the parent has already
             // delivered startup rows. Only reset when the source really changes.
@@ -95,9 +140,9 @@ const Canvas = forwardRef(
             } else {
                 sweep.current.reframe(points, ratePending);
             }
-            if (last.accelEnabled !== accelEnabled) accelClock.current = new AccelClock();
-            source.current = { channelKey, snapShotRef, accelEnabled };
-        }, [points, ratePending, channelKey, snapShotRef, accelEnabled]);
+            if (last.accelEnabled !== accelEnabled || last.bandMotionRate !== bandMotionRate) accelClock.current = new AccelClock(bandMotionRate);
+            source.current = { channelKey, snapShotRef, accelEnabled, bandMotionRate };
+        }, [points, ratePending, channelKey, snapShotRef, accelEnabled, bandMotionRate]);
 
         const writePoint = (position: number, row?: number[]) => {
             plots.current.forEach(({ line }, i) => line.setY(position, row?.[i] ?? NaN));
@@ -121,8 +166,9 @@ const Canvas = forwardRef(
         useImperativeHandle(
             ref,
             () => ({
-                updateData(data: number[]) {
+                updateData(data: number[], arrival = performance.now(), batch = 1, last = true) {
                     if (!pauseRef.current || currentSamplingRate <= 0) return;
+                    if (timeline.current) return timeline.current.signal(data, arrival, batch, last);
                     const live = sweep.current;
                     if (!live) return;
                     live.push(data, selectedChannels,
@@ -145,11 +191,49 @@ const Canvas = forwardRef(
                 },
                 updateAccel(rows: ImuRow[], arrival = performance.now()) {
                     if (!accelEnabled || !pauseRef.current || !rows.length) return;
+                    if (timeline.current) return timeline.current.motion(rows, arrival);
                     const dropped = accelClock.current.receive(rows, arrival);
                     if (dropped) console.warn(`ACCEL plot skipped ${dropped} queued readings; raw recording unaffected`);
                 },
             })
         );
+
+        // Match both plots in screen pixels, not divisions per panel. The
+        // shorter motion plot keeps a major line at zero without stretching cells.
+        const motionGrid = useRef<HTMLDivElement | null>(null);
+        const fillGrid = (grid: HTMLDivElement, panel: HTMLDivElement) => {
+            grid.replaceChildren();
+            const major = theme === "dark" ? "0.2" : "0.4";
+            const minor = theme === "dark" ? "0.05" : "0.1";
+            const add = (vertical: boolean, position: string, index: number) => {
+                const line = document.createElement("div");
+                line.className = "absolute bg-[rgb(128,128,128)]";
+                line.style.width = vertical ? "1px" : "100%";
+                line.style.height = vertical ? "100%" : "1px";
+                line.style[vertical ? "left" : "top"] = position;
+                line.style.opacity = index % 5 === 0 ? major : minor;
+                grid.appendChild(line);
+            };
+            const divisions = timeBase / 0.04;
+            for (let i=1; i<divisions; i++) add(true, `${(i*100/divisions).toFixed(3)}%`, i);
+            const pitch = (canvasContainerRef.current?.clientHeight || 0) / 50;
+            if (!pitch || !panel.clientHeight) return;
+            const half = panel.clientHeight / 2;
+            const limit = Math.ceil(half / pitch);
+            for (let i=1-limit; i<limit; i++) {
+                add(false, `${((half+i*pitch)*100/panel.clientHeight).toFixed(3)}%`, i);
+            }
+        };
+        const resizeMotionGrid = useEffectEvent(() => {
+            if (motionGrid.current && accelContainerRef.current) fillGrid(motionGrid.current, accelContainerRef.current);
+        });
+        const createGrid = (panel: HTMLDivElement) => {
+            const grid = document.createElement("div");
+            grid.className = "absolute inset-0 pointer-events-none overflow-hidden";
+            fillGrid(grid, panel);
+            if (panel === accelContainerRef.current) motionGrid.current = grid;
+            return grid;
+        };
 
         const createAccelCanvas = () => {
             const container = accelContainerRef.current;
@@ -162,32 +246,7 @@ const Canvas = forwardRef(
             });
             container.replaceChildren();
 
-            // Same grid as the channel plots, with a stronger centre (0 g) line.
-            const grid = document.createElement("div");
-            grid.className = "absolute inset-0 pointer-events-none";
-            const major = theme === "dark" ? "0.2" : "0.4";
-            const minor = theme === "dark" ? "0.05" : "0.1";
-            const vertical = timeBase * 5;
-            for (let j = 1; j < vertical; j++) {
-                const line = document.createElement("div");
-                line.className = "absolute bg-[rgb(128,128,128)]";
-                line.style.width = "1px";
-                line.style.height = "100%";
-                line.style.left = `${((j / vertical) * 100).toFixed(3)}%`;
-                line.style.opacity = minor;
-                grid.appendChild(line);
-            }
-            const horizontal = 8;
-            for (let j = 1; j < horizontal; j++) {
-                const line = document.createElement("div");
-                line.className = "absolute bg-[rgb(128,128,128)]";
-                line.style.height = "1px";
-                line.style.width = "100%";
-                line.style.top = `${((j / horizontal) * 100).toFixed(3)}%`;
-                line.style.opacity = j === horizontal / 2 ? major : minor;
-                grid.appendChild(line);
-            }
-            container.appendChild(grid);
+            container.appendChild(createGrid(container));
 
             const canvas = document.createElement("canvas");
             canvas.width = container.clientWidth;
@@ -196,10 +255,10 @@ const Canvas = forwardRef(
             container.appendChild(canvas);
 
             const wglp = new WebglPlot(canvas);
-            // Same number of points as the channel plots: one per channel sample.
+            const motionPoints = paired ? Math.max(2, Math.round(bandMotionRate * timeBase)) : points;
             const palette = accelThemeColors[theme === "dark" ? "dark" : "light"];
             const lines = palette.map((hex) => {
-                const line = new WebglLine(hexToColor(hex, theme), points);
+                const line = new WebglLine(hexToColor(hex, theme), motionPoints);
                 line.lineSpaceX(0, 1);
                 wglp.addLine(line);
                 return line;
@@ -220,36 +279,7 @@ const Canvas = forwardRef(
             container.replaceChildren();
             const newWglPlots: SignalPlot[] = [];
 
-            // Create grid lines
-            const canvasWrapper = document.createElement("div");
-            canvasWrapper.className = "absolute inset-0";
-            const opacityDarkMajor = "0.2";
-            const opacityDarkMinor = "0.05";
-            const opacityLightMajor = "0.4";
-            const opacityLightMinor = "0.1";
-            const numGridLines = timeBase / 0.04; // 40 ms minor, 200 ms major
-
-            for (let j = 1; j < numGridLines; j++) {
-                const gridLineX = document.createElement("div");
-                gridLineX.className = "absolute bg-[rgb(128,128,128)]";
-                gridLineX.style.width = "1px";
-                gridLineX.style.height = "100%";
-                gridLineX.style.left = `${((j / numGridLines) * 100).toFixed(3)}%`;
-                gridLineX.style.opacity = j % 5 === 0 ? (theme === "dark" ? opacityDarkMajor : opacityLightMajor) : (theme === "dark" ? opacityDarkMinor : opacityLightMinor);
-                canvasWrapper.appendChild(gridLineX);
-            }
-
-            const horizontalline = 50;
-            for (let j = 1; j < horizontalline; j++) {
-                const gridLineY = document.createElement("div");
-                gridLineY.className = "absolute bg-[rgb(128,128,128)]";
-                gridLineY.style.height = "1px";
-                gridLineY.style.width = "100%";
-                gridLineY.style.top = `${((j / horizontalline) * 100).toFixed(3)}%`;
-                gridLineY.style.opacity = j % 5 === 0 ? (theme === "dark" ? opacityDarkMajor : opacityLightMajor) : (theme === "dark" ? opacityDarkMinor : opacityLightMinor);
-                canvasWrapper.appendChild(gridLineY);
-            }
-            container.appendChild(canvasWrapper);
+            container.appendChild(createGrid(container));
 
             // Create canvasElements for each selected channel
             selectedChannels.forEach((channelNumber) => {
@@ -263,7 +293,7 @@ const Canvas = forwardRef(
                 canvas.className = "absolute inset-0 w-full h-full block rounded-xl";
 
                 const badge = document.createElement("div");
-                badge.className = "absolute text-gray-500 text-sm rounded-full p-2 m-2";
+                badge.className = "stream-label absolute";
                 badge.innerText = `CH${channelNumber}`;
 
                 canvasWrapper.appendChild(badge);
@@ -304,8 +334,21 @@ const Canvas = forwardRef(
 
 
         const drawPlots = useEffectEvent(() => {
-            const head = pauseRef.current || !snapShotRef.current[currentSnapshot - 1] ? sweep.current?.head : undefined;
-            plots.current.forEach(({ canvas, plot, line, marker }) => {
+            const clock = timeline.current;
+            const span = timeBase * 1000;
+            const completed = clock ? Math.floor(clock.cursor / span) : 0;
+            if (clock) {
+                const flags = snapShotRef.current;
+                for (let i = 0; i < flags.length; i++) flags[i] = i < Math.min(completed, 5);
+            }
+            const snapshot = !pauseRef.current && snapShotRef.current[currentSnapshot - 1] ? currentSnapshot : 0;
+            const view = clock?.view(span, snapshot);
+            if (view) accelLinesRef.current.forEach((line, i) => {
+                paintTrack(line, view.motion, view.oldMotion, view.from, span, i + 1, 16384 * ACCEL_DISPLAY_RANGE_G);
+            });
+            plots.current.forEach(({ canvas, plot, line, marker }, i) => {
+                const cursor = view ? paintTrack(line, view.signal, view.oldSignal, view.from, span, selectedChannels[i]) : sweep.current?.head;
+                const head = snapshot ? undefined : cursor;
                 plot.gScaleY = Zoom;
                 const y = head === undefined ? NaN : line.getY(head);
                 marker.visible = Number.isFinite(y) && canvas.width > 0 && canvas.height > 0 && Zoom !== 0;
@@ -326,7 +369,7 @@ const Canvas = forwardRef(
                 createCanvasElements();
                 createAccelCanvas();
             }
-            repaint();
+            if (!timeline.current) repaint();
             drawPlots();
         });
 
@@ -344,11 +387,14 @@ const Canvas = forwardRef(
                     plot.viewport(0, 0, width, height);
                     resized = true;
                 }
-                if (resized) drawPlots();
+                if (resized) {
+                    resizeMotionGrid();
+                    drawPlots();
+                }
             });
             canvases.forEach(({ canvas }) => observer.observe(canvas));
             return () => observer.disconnect();
-        }, [theme, timeBase, channelKey, accelEnabled]);
+        }, [theme, timeBase, channelKey, accelEnabled, paired, bandMotionRate]);
 
         useLayoutEffect(() => {
             redraw(false);
@@ -356,29 +402,35 @@ const Canvas = forwardRef(
 
         useLayoutEffect(() => {
             if (!pauseRef.current) {
+                if (timeline.current) {
+                    timeline.current.pause();
+                    drawPlots();
+                    return;
+                }
                 sweep.current?.interrupt();
-                accelClock.current = new AccelClock();
+                accelClock.current = new AccelClock(bandMotionRate);
                 return;
             }
             const animate = (time: number) => {
-                advanceFrame?.(time);
+                if (timeline.current) timeline.current.advance(time);
+                else advanceFrame?.(time);
                 drawPlots();
                 frame = requestAnimationFrame(animate);
             };
             let frame = requestAnimationFrame(animate);
             return () => cancelAnimationFrame(frame);
-        }, [isDisplay, pauseRef, advanceFrame]);
+        }, [isDisplay, pauseRef, advanceFrame, bandMotionRate]);
 
         const accelPalette = accelThemeColors[theme === "dark" ? "dark" : "light"];
         return (
             <>
-                <main className=" flex flex-col flex-[1_1_0%] min-h-80 bg-highlight  rounded-2xl m-4 relative"
+                <main className="stream-panel flex flex-col flex-[1_1_0%] min-h-64 relative"
                     ref={canvasContainerRef}
                 >
                 </main>
                 {accelEnabled && (
-                    <div className="flex-none h-[16vh] min-h-24 bg-highlight rounded-2xl mx-4 mb-4 -mt-2 relative">
-                        <div className="absolute z-10 flex items-center gap-2 text-gray-500 text-sm rounded-full p-2 m-2 pointer-events-none">
+                    <div className="stream-panel flex-none h-[16vh] min-h-24 relative">
+                        <div className="stream-label absolute z-10 flex items-center gap-2">
                             <span>ACCEL</span>
                             {["X", "Y", "Z"].map((axis, i) => (
                                 <span key={axis} style={{ color: accelPalette[i] }}>{axis}</span>

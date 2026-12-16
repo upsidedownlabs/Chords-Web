@@ -142,6 +142,7 @@ test('BLE drop flushes both files exactly once before rename', async () => {
     await render().disconnect();
     assert.equal(closed, true);
     assert.deepEqual(writes(messages).map(m => m.data), [[[0, 7]], [[1, -1, 2, 3]]]);
+    assert.ok(messages.find(m=>m.action==='finishRecording')?.interrupted);
     const rename = messages.find(m => m.action === 'renameRecording');
     assert.deepEqual(rename.files, writes(messages).map(m => m.filename));
     assert.match(rename.newBase, /^Arm_test-/);
@@ -161,12 +162,12 @@ test('serial EOF saves a single row and the next session starts empty', async ()
     assert.deepEqual(writes(messages).map(m => m.data), [[[5, 5]], [[6, 6]]]);
 });
 
-test('only an explicit selection download sends live channels', () => {
+test('only explicitly chosen recorded channels are projected, independently of the live plot', () => {
     const { ui, messages } = mount();
     ui.downloadRecording('Wide.csv');
     ui.downloadRecording();
-    ui.downloadRecording('Wide.csv', 'selection');
-    assert.deepEqual(messages.map(m => m.selectedChannels), [undefined, undefined, [1]]);
+    ui.downloadRecording('Wide.csv', 'selection', [2,5]);
+    assert.deepEqual(messages.map(m => m.selectedChannels), [undefined, undefined, [2,5]]);
 });
 
 test('recovery requests a distinct, clearly named download', async () => {

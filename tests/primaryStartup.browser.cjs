@@ -15,7 +15,7 @@ async function run() {
         import DataPass from './src/components/DataPass';
         import { Sweep } from './src/components/plotTiming';
         window.primarySweep = Sweep;
-        const plots = {};
+        const plots = window.tracePlots = {};
         const update = WebglPlot.prototype.update;
         WebglPlot.prototype.update = function () {
             plots[this.webgl.canvas.id || 'imu'] = this;
@@ -73,6 +73,25 @@ async function run() {
             assert.deepEqual(await page.evaluate(value => start(value), first), [500, first, -0.125, 0.25, 0.375, 0.5]);
             await page.evaluate(() => stop());
         }
+        const band = await page.evaluate(async () => {
+            const c = window.controls;
+            c.setCurrentSamplingRate(500); c.setRatePending(false); c.setBandMotionRate(100);
+            c.Accel(true); c.Connection(true);
+            await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+            for (let i=0;i<20;i++) c.datastream([i,0.25],performance.now(),20,i===19);
+            c.accelstream(Array.from({length:5},(_,i)=>[i,16384,0,0]));
+            await new Promise(r=>setTimeout(r,350));
+            return ['canvas1','imu'].map(k=>window.tracePlots[k].linesData[0].webglNumPoints);
+        });
+        assert.deepEqual(band,[20,5]);
+        const grids = await page.evaluate(() => Array.from(document.querySelectorAll('canvas')).map(c=>{
+            const container=c.id?c.parentElement.parentElement:c.parentElement;
+            return Array.from(container.firstElementChild.children).filter(l=>l.style.left).map(l=>[l.style.left,l.style.opacity]);
+        }));
+        assert.ok(grids[0].length>0);
+        assert.deepEqual(grids.at(-1),grids[0], 'ACCEL and EMG must use the same time divisions and contrast');
+        console.log('PASS: Band uses separate EMG and XYZ vertices');
+        await page.evaluate(() => { stop(); controls.setBandMotionRate(0); });
         await page.evaluate(() => {
             const proto = window.primarySweep.prototype;
             const original = proto.push;

@@ -7,19 +7,34 @@ const { readFileSync } = require('node:fs');
 const idb = require('fake-indexeddb');
 const integration = (name, fn) => test(name, { timeout: 5000 }, fn);
 
+// A fake IndexedDB factory represents a separate browser origin. Scope real
+// Web Locks the same way; two workers sharing one factory still contend.
+const origins = new WeakMap();
 function worker(indexedDB = new idb.IDBFactory()) {
+    if (!origins.has(indexedDB)) origins.set(indexedDB, crypto.randomUUID());
+    const nav = { locks: globalThis.navigator?.locks && { request: (key, ...args) =>
+        navigator.locks.request(origins.get(indexedDB) + ':' + key, ...args) } };
     const { outputText } = ts.transpileModule(readFileSync('workers/indexedDBWorker.ts', 'utf8'), {
         compilerOptions: { module: ts.ModuleKind.CommonJS, esModuleInterop: true, target: ts.ScriptTarget.ES2022 },
     });
     const replies = [];
     const self = { postMessage: reply => replies.shift()(reply) };
-    new Function('self', 'indexedDB', 'IDBKeyRange', 'exports', 'require', outputText)(self, indexedDB, idb.IDBKeyRange, {}, require);
+    new Function('self', 'indexedDB', 'IDBKeyRange', 'exports', 'require', 'navigator', outputText)(self, indexedDB, idb.IDBKeyRange, {}, require, nav);
     let requestId = 0;
     return (action, payload = {}) => new Promise(resolve => {
         replies.push(resolve);
         self.onmessage({ data: { action, requestId: ++requestId, ...payload } });
     });
 }
+
+integration('ZIP keeps the device configuration captured with a raw recording',async()=>{
+    const send=worker();
+    const acquisition={profile:1,channels:3,signal:500,xyz:0,bits:12,transport:'BLE'};
+    await send('write',{filename:'Lite.csv',data:[[0,1,2,4095]],rawADC:true,acquisition});
+    const reply=await send('saveAsZip');
+    const zip=await JSZip.loadAsync(await reply.blob.arrayBuffer());
+    assert.deepEqual(JSON.parse(await zip.file('Lite/Lite.json').async('string')), acquisition);
+});
 
 integration('raw startup ADC counts are labelled even for selected channels', async () => {
     const send = worker();
@@ -310,4 +325,228 @@ integration('recovery never creates a missing database', async () => {
     const reply = await worker(factory)('saveRecoveryZip');
     assert.equal(reply.success, false);
     assert.deepEqual(await factory.databases(), []);
+});
+const pair = ['Run.csv', 'Run-Accel.csv'];
+async function expectBlocked(send, files) {
+    for (const filename of files) {
+        const csv = await send('saveDataByFilename', { filename });
+        assert.equal(csv.success, false);
+        assert.match(csv.error, /incomplete/i);
+        assert.equal(csv.blob, undefined);
+    }
+    const zip = await send('saveAsZip');
+    assert.equal(zip.success, false);
+    assert.equal(zip.blob, undefined);
+}
+
+integration('open pair survives worker loss; a replacement cannot certify or overwrite it', async () => {
+    const factory = new idb.IDBFactory();
+    const send = worker(factory);
+    const begin = await send('beginRecording', { files: pair });
+    assert.ok(begin.success, begin.error);
+    for (const filename of pair) assert.ok((await send('write', { filename, data: [[0, 4]] })).success);
+    const restart = worker(factory);
+    assert.equal((await restart('finishRecording', { files: pair, interrupted: false })).success, false);
+    assert.equal((await restart('beginRecording', { files: pair })).success, false);
+    await expectBlocked(restart, pair);
+    assert.ok((await restart('saveRecoveryZip')).success);
+});
+integration('queued clean finish drops empty partner and preserves first batch schema through rename', async () => {
+    const send = worker();
+    const replies = await Promise.all([
+        send('beginRecording', { files: pair }),
+        send('write', { filename: pair[1], data: [[1, 2, 3, 4]], columns: ['X', 'Y', 'Z'] }),
+        send('finishRecording', { files: pair, interrupted: false }),
+        send('renameRecording', { files: pair, base: 'Run', newBase: 'Clean' }),
+        send('saveAsZip'),
+    ]);
+    for (const reply of replies) assert.ok(reply.success, `${reply.action}: ${reply.error}`);
+    assert.deepEqual((await send('getFileCountFromIndexedDB')).allData, ['Clean-Accel.csv']);
+    const zip = await JSZip.loadAsync(await replies.at(-1).blob.arrayBuffer());
+    assert.equal(await zip.file('Clean/Clean-Accel.csv').async('string'), 'Counter,X,Y,Z\n1,2,3,4');
+});
+integration('aborted middle batch poisons both streams despite later commits, rename and reload', async () => {
+    const factory = new idb.IDBFactory();
+    const send = worker(factory);
+    assert.ok((await send('beginRecording', { files: pair })).success);
+    for (const filename of pair) assert.ok((await send('write', { filename, data: [[1, 1]] })).success);
+    const restore = abortMetadataWrite(pair[1]);
+    try {
+        assert.equal((await send('write', { filename: pair[1], data: [[2, 2]] })).success, false);
+    } finally { restore(); }
+    assert.ok((await send('write', { filename: pair[1], data: [[3, 3]] })).success);
+    assert.equal((await send('finishRecording', { files: pair, interrupted: false })).success, false);
+    const renamed = await send('renameRecording', { files: pair, base: 'Run', newBase: 'Broken' });
+    assert.deepEqual(renamed.renamed, ['Broken.csv', 'Broken-Accel.csv']);
+    const restart = worker(factory);
+    await expectBlocked(restart, renamed.renamed);
+    const recovery = await restart('saveRecoveryZip');
+    const archive = await JSZip.loadAsync(await recovery.blob.arrayBuffer());
+    const manifest = JSON.parse(await archive.file('RECOVERY.json').async('string'));
+    const chunk = manifest.chunks.find(c => c.filename === 'Broken-Accel.csv');
+    assert.equal(await archive.file(chunk.path).async('string'), 'Counter,Value1\n1,1\n3,3');
+});
+integration('aborted reservation leaves neither file and queued writes cannot bypass begin', async () => {
+    const send = worker();
+    const restore = abortMetadataWrite(pair[1]);
+    try {
+        const [begin, write] = await Promise.all([
+            send('beginRecording', { files: pair }),
+            send('write', { filename: pair[0], data: [[0, 1]] }),
+        ]);
+        assert.equal(begin.success, false);
+        assert.equal(write.success, false);
+        assert.deepEqual((await send('getFileCountFromIndexedDB')).allData, []);
+    } finally { restore(); }
+    assert.ok((await send('beginRecording', { files: pair })).success);
+});
+for (const reason of ['interrupted', 'partial finish', 'finish abort', 'first batch abort']) {
+    integration(`${reason} cannot release either reservation`, async () => {
+        const factory = new idb.IDBFactory();
+        const send = worker(factory);
+        assert.ok((await send('beginRecording', { files: pair })).success);
+        assert.ok((await send('write', { filename: pair[0], data: [[0, 2]] })).success);
+        if (reason === 'finish abort') assert.ok((await send('write', { filename: pair[1], data: [[0, 3]] })).success);
+        const restore = reason.endsWith('abort') ? abortMetadataWrite(pair[1]) : () => {};
+        try {
+            if (reason === 'first batch abort') {
+                assert.equal((await send('write', { filename: pair[1], data: [[0, 3]] })).success, false);
+            }
+            const files = reason === 'partial finish' ? pair.slice(0, 1) : pair;
+            assert.equal((await send('finishRecording', { files, interrupted: reason === 'interrupted' })).success, false);
+        } finally { restore(); }
+        await expectBlocked(worker(factory), pair);
+    });
+}
+integration('timed rows span chunk boundaries without shifting selected channels or XYZ', async () => {
+    const factory = new idb.IDBFactory();
+    const send = worker(factory);
+    const acquisition = { profile: 2, transport: 'BLE' };
+    const data = Array.from({ length: 1001 }, (_, i) => [i, i + 11, i + 22]);
+    const timing = data.map(([i]) => [4294967295 - i, i * 100, 3]);
+    assert.ok((await send('beginRecording', { files: pair })).success);
+    for (const [start, end] of [[0, 998], [998, 1001]]) {
+        const reply = await send('write', { filename: pair[0], rawADC: true,
+            acquisition: start ? undefined : acquisition, data: data.slice(start, end), timing: timing.slice(start, end) });
+        assert.ok(reply.success, reply.error);
+    }
+    assert.ok((await send('write', { filename: pair[1], columns: ['X', 'Y', 'Z'],
+        data: [[2, -1, 3, 4]], timing: [[0, 4294967295, 1]] })).success);
+    assert.ok((await send('finishRecording', { files: pair, interrupted: false })).success);
+    const restart = worker(factory);
+    const selectedChannels = [2, 1];
+    const expected = ['Counter,Sequence,Device_us,Flags,Channel2_ADC_counts,Channel1_ADC_counts',
+        ...data.map(([i, a, b]) => [i, ...timing[i], b, a].join(','))].join('\n');
+    const csv = await restart('saveDataByFilename', { filename: pair[0], selectedChannels });
+    assert.equal((await csv.blob.text()).split('\n')[0], expected.split('\n')[0]);
+    assert.equal(await csv.blob.text(), expected);
+    const zip = await JSZip.loadAsync(await (await restart('saveAsZip', { selectedChannels })).blob.arrayBuffer());
+    assert.equal(await zip.file('Run/Run.csv').async('string'), expected);
+    assert.equal(await zip.file('Run/Run-Accel.csv').async('string'), 'Counter,Sequence,Device_us,Flags,X,Y,Z\n2,0,4294967295,1,-1,3,4');
+    assert.deepEqual(JSON.parse(await zip.file('Run/Run.json').async('string')), acquisition);
+    assert.equal((await restart('saveDataByFilename', { filename: pair[0], selectedChannels: [3] })).success, false);
+});
+integration('timing count, shape, range and mode errors abort the batch and poison the pair', async () => {
+    for (const timing of [[], [[1, 2]], [[1, 4294967296, 0]], [[1, 2, NaN]], undefined]) {
+        const send = worker();
+        assert.ok((await send('beginRecording', { files: pair })).success);
+        const filename = pair[0];
+        assert.ok((await send('write', { filename, data: [[0, 7]], timing: [[1, 2, 3]] })).success);
+        const bad = await send('write', { filename, data: [[1, 8]], timing });
+        assert.equal(bad.success, false);
+        assert.match(bad.error, /timing/i);
+        assert.equal((await send('finishRecording', { files: pair, interrupted: false })).success, false);
+        await expectBlocked(send, pair);
+    }
+});
+
+integration('normal exports refuse a stored timing count mismatch', async t => {
+    const { send } = await legacyFixture(t, (files, chunks) => {
+        files.put({ filename: 'A.csv', timed: true, totalRecords: 1, totalChunks: 1 });
+        chunks.put({ filename: 'A.csv', chunkIndex: 0, data: [[0, 7]], timing: [] });
+    });
+    for (const action of ['saveAsZip', 'saveDataByFilename']) {
+        const reply = await send(action, { filename: 'A.csv' });
+        assert.equal(reply.success, false);
+        assert.match(reply.error, /timing/i);
+    }
+});
+integration('read-only recovery includes timed rows from interrupted sessions', async () => {
+    const send = worker();
+    assert.ok((await send('beginRecording', { files: pair })).success);
+    assert.ok((await send('write', { filename: pair[0], data: [[2, 11]], timing: [[3, 4, 5]] })).success);
+    const zip = await JSZip.loadAsync(await (await send('saveRecoveryZip')).blob.arrayBuffer());
+    assert.equal(await zip.file('chunk-1.csv').async('string'), 'Counter,Sequence,Device_us,Flags,Value1\n2,3,4,5,11');
+});
+integration('fresh worker cannot silently append to a finalized capture', async () => {
+    const factory = new idb.IDBFactory();
+    const send = worker(factory);
+    const filename = pair[0];
+    assert.ok((await send('beginRecording', { files: pair })).success);
+    assert.ok((await send('write', { filename, data: [[1, 11]] })).success);
+    assert.ok((await send('finishRecording', { files: pair, interrupted: false })).success);
+    const restart = worker(factory);
+    assert.equal((await restart('write', { filename, data: [[2, 22]] })).success, false);
+    assert.equal(await (await restart('saveDataByFilename', { filename })).blob.text(), 'Counter,Channel1\n1,11');
+});
+integration('a declared motion stream cannot silently disappear on clean finish',async()=>{
+ const send=worker();await send('beginRecording',{files:pair});
+ await send('write',{filename:pair[0],data:[[1,2,3,4]]});
+ assert.equal((await send('finishRecording',{files:pair,interrupted:false,requirePair:true})).success,false);
+ assert.equal((await send('saveAsZip')).success,false);
+});
+integration('CSV and ZIP do not require a single full recording string',async()=>{
+ const send=worker(),filename='Long.csv';
+ const data=Array.from({length:2001},(_,i)=>[i%256,i]);
+ await send('write',{filename,data});
+ const join=Array.prototype.join;
+ let csv,zip;
+ try {
+  Array.prototype.join=function(sep){if(sep==='\n' && this[0]?.startsWith?.('Counter,') && this.some(s=>s.includes('\n')))throw Error('unbounded join');return join.call(this,sep)};
+  csv=await send('saveDataByFilename',{filename});zip=await send('saveAsZip');
+ }finally{Array.prototype.join=join}
+ assert.ok(csv.success,csv.error);assert.ok(zip.success,zip.error);
+ const text=await csv.blob.text();assert.equal(text.split('\n').length,2002);
+ assert.equal(await (await JSZip.loadAsync(await zip.blob.arrayBuffer())).file('Long/Long.csv').async('string'),text);
+});
+integration('channel picker uses stored row width, not the live device, timing fields or file name',async()=>{
+ const send=worker();
+ await send('write',{filename:'Wide.csv',data:[[1,1,2,3,4,5,6]],timing:[[1,2,2]]});
+ await send('write',{filename:'Old.csv',data:[[1,2,3,4]]});
+ await send('write',{filename:'Motion.csv',data:[[1,2,3,4]],columns:['X','Y','Z']});
+ await send('beginRecording',{files:['Interrupted.csv']});
+ assert.equal((await send('recordingChannels',{filename:'Wide.csv'})).channelCount,6);
+ assert.equal((await send('recordingChannels',{filename:'Old.csv'})).channelCount,3);
+ for(const filename of ['Motion.csv','Interrupted.csv','Missing.csv'])assert.equal((await send('recordingChannels',{filename})).success,false);
+ const list=await send('listRecordings');
+ assert.ok(list.recordings.find(f=>f.filename==='Motion.csv').motion);
+ assert.ok(list.recordings.find(f=>f.filename==='Interrupted.csv').incomplete);
+});
+integration('another tab cannot delete a live reservation or clear all its data', async()=>{
+ const db=new idb.IDBFactory(), owner=worker(db),other=worker(db);
+ assert.ok((await owner('beginRecording',{files:pair})).success);
+ assert.ok((await owner('write',{filename:pair[0],data:[[0,4]]})).success);
+ assert.equal((await other('deleteFile',{filename:pair[0]})).success,false);
+ assert.equal((await other('deleteAll')).success,false);
+ assert.ok((await owner('finishRecording',{files:pair,interrupted:false})).success);
+ assert.ok((await other('deleteFile',{filename:pair[0]})).success);
+});
+integration('a failed reservation cannot rename the original recording',async()=>{
+ const db=new idb.IDBFactory(),owner=worker(db),other=worker(db);
+ await owner('write',{filename:pair[0],data:[[0,4]]});
+ assert.equal((await other('beginRecording',{files:pair})).success,false);
+ await other('finishRecording',{files:pair,interrupted:true});
+ assert.equal((await other('renameRecording',{files:pair,base:'Run',newBase:'Unrelated'})).success,false);
+ assert.deepEqual((await owner('getFileCountFromIndexedDB')).allData,[pair[0]]);
+});
+integration('delayed rename cannot move a replacement recording from another tab',async()=>{
+ const db=new idb.IDBFactory(),a=worker(db),b=worker(db),filename=pair[0],files=[filename];
+ for(const send of [a,b]){
+   if(send===b)assert.ok((await b('deleteFile',{filename})).success);
+   assert.ok((await send('beginRecording',{files})).success);
+   assert.ok((await send('write',{filename,data:[[0,send===b?99:1]]})).success);
+   assert.ok((await send('finishRecording',{files,interrupted:false})).success);
+ }
+ assert.equal((await a('renameRecording',{files,base:'Run',newBase:'Stale'})).success,false);
+ assert.equal(await (await b('saveDataByFilename',{filename})).blob.text(),'Counter,Channel1\n0,99');
 });

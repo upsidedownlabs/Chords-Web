@@ -13,7 +13,7 @@ import ECG from "./ECG"; // Import the ECG (heart rate) view
 
 export type BitSelection = 10 | 12 | 14 | 16;
 
-type PendingPlotEvent = { signal: number[] } | { motion: ImuRow[]; arrival: number };
+type PendingPlotEvent = { signal: number[]; arrival: number; batch: number; last: boolean } | { motion: ImuRow[]; arrival: number };
 // Bound a stalled START write independently of the recording path.
 const MAX_STARTUP_ROWS = 24_000;
 
@@ -23,6 +23,8 @@ const DataPass = () => {
   const [FFTConnected, setFFTConnected] = useState<boolean>(false); // Connection status
   const [RepForgeConnected, setRepForgeConnected] = useState<boolean>(false); // Connection status
   const [ECGConnected, setECGConnected] = useState<boolean>(false); // Connection status
+  const [bufferedBand, setBufferedBand] = useState(false);
+  const [bandMotionRate, setBandMotionRate] = useState(0);
   const [accelAvailable, setAccelAvailable] = useState<boolean>(false); // NPG Lite Band accelerometer streaming
   const [isDisplay, setIsDisplay] = useState<boolean>(true); // Display state
   const [canvasCount, setCanvasCount] = useState<number>(1); // Number of canvases
@@ -38,6 +40,7 @@ const DataPass = () => {
   const [selectedChannel, setSelectedChannel] = useState<number>(1);
   const pacer = useRef(new DisplayPacer<number[]>());
   const displayRate = useRef(0);
+  const paired = useRef(false);
   const paint = useCallback((row: number[]) => {
     try { canvasRef.current?.updateData(row); }
     catch (error) { console.warn('Plot update failed:', error); }
@@ -62,14 +65,16 @@ const DataPass = () => {
     else if (queue.count <= MAX_STARTUP_ROWS) console.warn("Startup plot buffer full; skipping display rows");
     queue.count += count;
   }, []);
-  const datastream = useCallback((data: number[]) => {
+  const datastream = useCallback((data: number[], arrival = performance.now(), batch = 1, last = true) => {
     if (!pauseRef.current) return;
-    if (!canvasRef.current) enqueue({ signal: data });
+    if (!canvasRef.current) enqueue({ signal: data, arrival, batch, last });
+    else if (paired.current) canvasRef.current.updateData(data, arrival, batch, last);
     else pacer.current.push(data, performance.now(), displayRate.current, paint);
   }, [enqueue, paint]);
   useLayoutEffect(() => {
     displayRate.current = currentSamplingRate;
-  }, [currentSamplingRate]);
+    paired.current = isConnected && accelAvailable && bandMotionRate > 0;
+  }, [currentSamplingRate, isConnected, accelAvailable, bandMotionRate]);
   const advanceFrame = useCallback((time: number) => {
     if (pauseRef.current) pacer.current.frame(time, displayRate.current, paint);
   }, [paint]);
@@ -98,7 +103,7 @@ const DataPass = () => {
     let warned = false;
     for (const event of events) {
       try {
-        if ("signal" in event) canvas.updateData(event.signal);
+        if ("signal" in event) canvas.updateData(event.signal, event.arrival, event.batch, event.last);
         else canvas.updateAccel(event.motion, event.arrival);
       } catch (error) {
         // A failed drawing callback must not tear down the acquisition tree.
@@ -108,7 +113,7 @@ const DataPass = () => {
     }
   }, [isConnected, currentSamplingRate]);
   return (
-    <div className="flex flex-col h-screen m-0 p-0 bg-g ">
+    <div className="stream-workspace flex flex-col min-h-screen h-dvh bg-g">
       <div className="bg-highlight">
         <Navbar />
       </div>
@@ -127,6 +132,8 @@ const DataPass = () => {
           timeBase={timeBase}
           currentSamplingRate={currentSamplingRate}
           ratePending={ratePending}
+          bandMotionRate={bandMotionRate}
+          bufferedBand={bufferedBand}
           accelEnabled={accelAvailable}
         />
       ) : FFTConnected ? (
@@ -175,6 +182,8 @@ const DataPass = () => {
         FFT={setFFTConnected}
         RepForge={setRepForgeConnected}
         ECG={setECGConnected}
+        setBandMotionRate={setBandMotionRate}
+        setBufferedBand={setBufferedBand}
         Accel={setAccelAvailable}
         selectedChannel={selectedChannel}
         setSelectedChannel={setSelectedChannel}

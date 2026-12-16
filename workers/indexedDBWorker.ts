@@ -2,6 +2,50 @@ import JSZip from 'jszip';
 
 const CHUNK_SIZE = 1000;
 
+// Only the worker that committed the reservations can certify the capture.
+// A crash loses this capability, not the on-disk export guard.
+interface RecordingSession { id: string; files: string[]; failed: boolean }
+let active: RecordingSession | undefined;
+let finished: RecordingSession | undefined;
+let releaseCapture: (() => void) | undefined;
+const captureLock = 'ChordsRecordings:capturing';
+
+// Shared across tabs, released automatically when a worker dies. The durable
+// marker alone cannot distinguish a crashed recording from a live one.
+async function holdCapture() {
+    if (!globalThis.navigator?.locks) return;
+    await new Promise<void>((resolve, reject) => {
+        navigator.locks.request(captureLock, {mode:'shared'}, () => new Promise<void>(release => {
+            releaseCapture = release;
+            resolve();
+        })).catch(reject);
+    });
+}
+
+async function deleteSaved(db:IDBDatabase, filename?:string) {
+    const remove = () => recordingTransaction(db, 'readwrite', async (files, chunks) => {
+        if (!globalThis.navigator?.locks) {
+            const entries:FileMetadata[] = await resultOf(files.getAll());
+            if (entries.some(f => (!filename || f.filename===filename) && f.openRecording))
+                throw Error('Cannot verify whether another tab is recording.');
+        }
+        if (filename) {
+            files.delete(filename);
+            chunks.delete(IDBKeyRange.bound([filename,0],[filename,Infinity]));
+        } else {
+            files.clear(); chunks.clear();
+        }
+    });
+    if (!globalThis.navigator?.locks) return remove();
+    return navigator.locks.request(captureLock, {mode:'exclusive', ifAvailable:true}, lock => {
+        if (!lock) throw Error('Stop recording in other tabs before deleting files.');
+        return remove();
+    });
+}
+// Once a client uses the lifecycle, a queued or late batch must never
+// silently fall back to the legacy standalone writer.
+let lifecycle = false;
+
 // Reply exactly once per request, even if opening the database fails. The
 // queue orders stop-time writes before rename and subsequent exports.
 let messageQueue: Promise<void> = Promise.resolve();
@@ -10,13 +54,21 @@ self.onmessage = ({ data: message }) => {
         const { action, requestId, filename } = message;
         let db: IDBDatabase | undefined;
         try {
+            if (action === 'beginRecording' || action === 'finishRecording') lifecycle = true;
+            if (action === 'beginRecording') finished = undefined;
+            if (action === 'write' && lifecycle && !active) throw new Error('No active recording.');
             db = await openIndexedDB(action === 'saveRecoveryZip');
             const result = await handleMessage(db, message);
             self.postMessage({ requestId, action, filename, success: true, ...result });
         } catch (error) {
+            // Includes failures to open the database. Never depend on another
+            // successful write (e.g. after quota exhaustion) to mark a gap.
+            if (action === 'write' && active) active.failed = true;
             self.postMessage({ requestId, action, filename, success: false,
                 error: error instanceof Error ? error.message : String(error) });
         } finally {
+            if (action === 'finishRecording') { finished = active; active = undefined; }
+            if (!active && releaseCapture) { releaseCapture(); releaseCapture = undefined; }
             db?.close();
         }
     });
@@ -25,9 +77,40 @@ self.onmessage = ({ data: message }) => {
 const handleMessage = async (db: IDBDatabase, message: MessageEvent['data']) => {
     const { action, data, filename, selectedChannels, columns, base, newBase, files } = message;
     switch (action) {
-        case 'write':
-            await writeToIndexedDB(db, data, filename, columns, message.rawADC === true);
+        case 'beginRecording':
+            if (active || !Array.isArray(files) || !files.length || new Set(files).size !== files.length ||
+                files.some(name => typeof name !== 'string' || !name)) throw new Error('Invalid or active recording.');
+            await holdCapture();
+            active = await beginRecording(db, files);
             break;
+        case 'finishRecording':
+            if (!active || active.failed || !Array.isArray(files) || files.length !== active.files.length ||
+                !active.files.every(name => files.includes(name)) || message.interrupted !== false) {
+                throw new Error('Incomplete recording. Try the read-only recovery export.');
+            }
+            await finishRecording(db, active, message.requirePair === true);
+            break;
+        case 'write':
+            await writeToIndexedDB(db, data, filename, columns, message.rawADC === true, message.acquisition, message.timing);
+            break;
+        case 'listRecordings':
+            return { recordings: await recordingTransaction(db, 'readonly', async files => {
+                const entries: FileMetadata[] = await resultOf(files.getAll());
+                return entries.map(({filename,columns,openRecording}) => ({
+                    filename, motion: !!columns, incomplete: !!openRecording,
+                }));
+            }) };
+        case 'recordingChannels':
+            return { channelCount: await recordingTransaction(db, 'readonly', async (files, chunks) => {
+                const file: FileMetadata | undefined = await resultOf(files.get(filename));
+                if (!file || file.openRecording || file.columns) throw Error('Signal channels are unavailable for this file.');
+                // Read just the first chunk. Legacy recordings have no acquisition
+                // descriptor, and timing fields are stored separately from ADC rows.
+                const chunk = await resultOf(chunks.get([filename, 0]));
+                const count = validateRow(chunk?.data?.[0], filename) - 1;
+                if (count > 16) throw Error('Unsupported recording width.');
+                return count;
+            }) };
         case 'getFileCountFromIndexedDB':
             return { allData: await getFileCountFromIndexedDB(db) };
         case 'saveRecoveryZip':
@@ -38,18 +121,17 @@ const handleMessage = async (db: IDBDatabase, message: MessageEvent['data']) => 
             return { blob: await saveDataByFilename(db, filename, selectedChannels) };
         case 'deleteFile':
             if (!filename) throw new Error('Filename is required.');
-            await recordingTransaction(db, 'readwrite', async (files, chunks) => {
-                files.delete(filename);
-                chunks.delete(IDBKeyRange.bound([filename, 0], [filename, Infinity]));
-            });
+            await deleteSaved(db, filename);
             break;
-        case 'renameRecording':
-            return { renamed: await renameRecording(db, base, newBase, files) };
+        case 'renameRecording': {
+            const owner = finished;
+            finished = undefined;
+            if (lifecycle && (!owner || !Array.isArray(files) || files.some(name => !owner.files.includes(name))))
+                throw Error('Recording name was not reserved by this session.');
+            return { renamed: await renameRecording(db, base, newBase, files, owner?.id) };
+        }
         case 'deleteAll':
-            await recordingTransaction(db, 'readwrite', async (files, chunks) => {
-                files.clear();
-                chunks.clear();
-            });
+            await deleteSaved(db);
             break;
         default:
             throw new Error('Invalid action');
@@ -59,6 +141,9 @@ const handleMessage = async (db: IDBDatabase, message: MessageEvent['data']) => 
 // Interface for metadata
 interface FileMetadata {
     filename: string;
+    // Missing on legacy files, session UUID while open, null once finalized.
+    openRecording?: string | null;
+    reservationId?: string;
     totalChunks: number;
     totalRecords: number;
     lastUpdated: Date;
@@ -67,6 +152,8 @@ interface FileMetadata {
     // (e.g. the accelerometer file); channel files leave this unset.
     columns?: string[];
     rawADC?: boolean;
+    timed?: boolean;
+    acquisition?: Record<string, unknown>;
 }
 
 // Function to open IndexedDB
@@ -149,24 +236,64 @@ const recordingTransaction = async <T>(db: IDBDatabase, mode: 'readonly' | 'read
     }
 };
 
-const writeToIndexedDB = (db: IDBDatabase, data: number[][], filename: string, columns?: string[], rawADC = false) =>
+const beginRecording = (db: IDBDatabase, files: string[]) =>
+    recordingTransaction(db, 'readwrite', async (metadata, chunks) => {
+        const id = crypto.randomUUID();
+        const now = new Date();
+        for (const filename of files) {
+            if (await resultOf(metadata.getKey(filename)) || await resultOf(chunks.index('byFilename').count(filename))) {
+                throw new Error(`Recording '${filename}' already exists.`);
+            }
+            metadata.put({ filename, reservationId: id, openRecording: id, totalRecords: 0, totalChunks: 0, created: now, lastUpdated: now });
+        }
+        return { id, files, failed: false };
+    });
+
+const finishRecording = async (db: IDBDatabase, session: RecordingSession, requirePair: boolean) => {
+    if (requirePair && session.files.length !== 2) throw Error("Incomplete recording: missing stream.");
+    const recorded = await recordingTransaction(db, 'readwrite', async metadata => {
+        let hasRows = false;
+        for (const filename of session.files) {
+            const file: FileMetadata = await resultOf(metadata.get(filename));
+            if (file?.openRecording !== session.id) throw new Error(`Incomplete recording '${filename}'.`);
+            if (!file.totalRecords) {
+                if (requirePair) throw Error("Incomplete recording: empty stream. Use recovery export.");
+                metadata.delete(filename);
+            } else {
+                hasRows = true;
+                file.openRecording = null;
+                metadata.put(file);
+            }
+        }
+        return hasRows;
+    });
+    if (!recorded) throw new Error('No recording samples received.');
+};
+
+const writeToIndexedDB = (db: IDBDatabase, data: number[][], filename: string, columns?: string[], rawADC = false, acquisition?: FileMetadata['acquisition'], timing?: number[][]) =>
     recordingTransaction(db, 'readwrite', async (files, chunks) => {
         const metadata: FileMetadata = await resultOf(files.get(filename)) ?? {
-            filename, totalChunks: 0, totalRecords: 0, created: new Date(), columns, rawADC,
+            filename, totalChunks: 0, totalRecords: 0, created: new Date(), columns, rawADC, acquisition,
         };
+        if (metadata.openRecording !== active?.id) throw new Error(`Missing or foreign recording for '${filename}'.`);
+        validateTiming(timing, data.length, filename, metadata.totalRecords ? !!metadata.timed : undefined);
+        if (!metadata.totalRecords && data.length) Object.assign(metadata, { columns, rawADC, acquisition, timed: timing !== undefined });
         let offset = 0;
         while (offset < data.length) {
             const chunkIndex = Math.floor(metadata.totalRecords / CHUNK_SIZE);
             const used = metadata.totalRecords % CHUNK_SIZE;
             const count = Math.min(CHUNK_SIZE - used, data.length - offset);
             const rows = data.slice(offset, offset + count);
+            const times = timing?.slice(offset, offset + count);
             if (used) {
                 const chunk = await resultOf(chunks.get([filename, chunkIndex]));
                 if (chunk?.data?.length !== used) throw new Error(`Inconsistent chunk for '${filename}'.`);
+                validateTiming(chunk.timing, used, filename, !!metadata.timed);
                 chunk.data.push(...rows);
+                if (times) chunk.timing.push(...times);
                 chunks.put(chunk);
             } else {
-                chunks.add({ filename, chunkIndex, data: rows });
+                chunks.add({ filename, chunkIndex, data: rows, timing: times });
             }
             offset += count;
             metadata.totalRecords += count;
@@ -175,6 +302,20 @@ const writeToIndexedDB = (db: IDBDatabase, data: number[][], filename: string, c
         metadata.lastUpdated = new Date();
         files.put(metadata);
     });
+
+const timingColumns = ['Sequence', 'Device_us', 'Flags'];
+
+const validateTiming = (timing: number[][] | undefined, count: number, filename: string, timed = timing !== undefined) => {
+    if (!timed && timing === undefined) return;
+    const invalid = () => new Error(`Missing or inconsistent timing in '${filename}'.`);
+    if (!timed || !Array.isArray(timing) || timing.length !== count) throw invalid();
+    for (const tuple of timing) {
+        if (!Array.isArray(tuple) || tuple.length !== timingColumns.length) throw invalid();
+        for (const value of tuple) {
+            if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) throw invalid();
+        }
+    }
+};
 
 const validateRow = (row: number[], filename: string, width?: number) => {
     if (!Array.isArray(row) || row.length < 2 || (width !== undefined && width !== row.length)) {
@@ -190,6 +331,7 @@ const validateRow = (row: number[], filename: string, width?: number) => {
 // device/view cannot describe earlier sessions or accelerometer files.
 const readCSV = async (chunks: IDBObjectStore, metadata: FileMetadata, selectedChannels?: number[]) => {
     const { filename, columns, totalChunks, totalRecords } = metadata;
+    if (metadata.openRecording) throw new Error(`Incomplete recording '${filename}'. Try the read-only recovery export.`);
     // Checking every expected key alone misses a trailing legacy write.
     if (!Number.isSafeInteger(totalRecords) || totalRecords < 1 ||
         await resultOf(chunks.index('byFilename').count(filename)) !== totalChunks) {
@@ -202,8 +344,9 @@ const readCSV = async (chunks: IDBObjectStore, metadata: FileMetadata, selectedC
     for (let i = 0; i < totalChunks; i++) {
         const chunk = await resultOf(chunks.get([filename, i]));
         if (!Array.isArray(chunk?.data) || !chunk.data.length) throw new Error(`Incomplete data for '${filename}'.`);
+        validateTiming(chunk.timing, chunk.data.length, filename, !!metadata.timed);
         const rows: string[] = [];
-        for (const row of chunk.data) {
+        for (const [index, row] of chunk.data.entries()) {
             width = validateRow(row, filename, width);
             if (!count) {
                 if (selection && (!selection.length || selection.some(n => !Number.isInteger(n) || n < 1 || n >= row.length))) {
@@ -211,15 +354,17 @@ const readCSV = async (chunks: IDBObjectStore, metadata: FileMetadata, selectedC
                 }
                 const header = columns ?? (selection ?? Array.from({ length: width - 1 }, (_, j) => j + 1))
                     .map(n => `Channel${n}${metadata.rawADC ? '_ADC_counts' : ''}`);
-                parts.push(['Counter', ...header].join(','));
+                parts.push(['Counter', ...(metadata.timed ? timingColumns : []), ...header].join(','));
             }
-            rows.push(selection ? [row[0], ...selection.map(n => row[n])].join(',') : row.join(','));
+            // Channel numbers always address the original signal row, never timing fields.
+            const values = selection ? selection.map(n => row[n]) : row.slice(1);
+            rows.push([row[0], ...(chunk.timing?.[index] ?? []), ...values].join(','));
             count++;
         }
-        if (rows.length) parts.push(rows.join('\n'));
+        if (rows.length) parts.push('\n' + rows.join('\n'));
     }
     if (count !== totalRecords) throw new Error(`Incomplete data for '${filename}'.`);
-    return parts.join('\n');
+    return new Blob(parts, {type: 'text/csv;charset=utf-8'});
 };
 
 // Folder a recording file goes in: its name without ".csv" and without the
@@ -239,20 +384,25 @@ const saveRecoveryZip = async (db: IDBDatabase) => {
         if (!keys.length) throw new Error('No stored chunks to recover.');
         // JSZip writes classic ZIP (one entry per chunk plus the manifest).
         if (keys.length >= 65534) throw new Error('Too many chunks for one recovery ZIP.');
-        const entries: { filename: string; chunkIndex: number; rows: number; path: string }[] = [];
+        const entries: { filename: string; chunkIndex: number; rows: number; path: string; unalignedTiming?: unknown }[] = [];
         for (const key of keys) {
-            const { filename, chunkIndex, data } = await resultOf(chunks.get(key));
+            const { filename, chunkIndex, data, timing } = await resultOf(chunks.get(key));
             if (!Array.isArray(data) || !data.length) throw new Error(`Unreadable chunk in '${filename}'.`);
             const path = `chunk-${entries.length + 1}.csv`;
             const rows = [];
             let width: number | undefined;
-            for (const row of data) {
+            // Never guess how to align damaged timing. Preserve it separately
+            // in the manifest so the original signal rows remain recoverable.
+            let aligned = timing;
+            try { validateTiming(timing, data.length, filename); } catch { aligned = undefined; }
+            for (const [index, row] of data.entries()) {
                 width = validateRow(row, filename, width);
-                rows.push(row.join(','));
+                rows.push(aligned ? [row[0], ...aligned[index], ...row.slice(1)].join(',') : row.join(','));
             }
             const header = Array.from({ length: data[0].length }, (_, i) => i ? `Value${i}` : 'Counter');
+            if (aligned) header.splice(1, 0, ...timingColumns);
             zip.file(path, [header.join(','), ...rows].join('\n'));
-            entries.push({ filename, chunkIndex, rows: rows.length, path });
+            entries.push({ filename, chunkIndex, rows: rows.length, path, unalignedTiming: aligned ? undefined : timing });
         }
         zip.file('RECOVERY.json', JSON.stringify({
             warning: 'Read-only recovery. Rows may be incomplete. Metadata is unverified; values are in stored order.',
@@ -265,12 +415,20 @@ const saveRecoveryZip = async (db: IDBDatabase) => {
 // Function to save all data as a ZIP file
 const saveAllDataAsZip = async (db: IDBDatabase, selectedChannels?: number[]): Promise<Blob> => {
     const zip = new JSZip();
+    let csvBytes = 0;
     // The file list and every entry must share a snapshot, even across tabs.
     await recordingTransaction(db, 'readonly', async (files, chunks) => {
         const entries: FileMetadata[] = await resultOf(files.getAll());
         for (const entry of entries) {
             const csv = await readCSV(chunks, entry, selectedChannels);
-            zip.folder(recordingFolderName(entry.filename))!.file(entry.filename, csv);
+            // Never build an engine-sized string. JSZip still buffers the final
+            // archive; offer individual chunk-backed CSVs before memory pressure.
+            csvBytes += csv.size;
+            if (csvBytes > 256 * 1024 * 1024) throw Error('Archive too large. Download each recording as CSV instead.');
+            zip.folder(recordingFolderName(entry.filename))!.file(entry.filename, csv.arrayBuffer(), {binary:true});
+            // Preserve CSV compatibility and never infer metadata for old files.
+            if (entry.acquisition) zip.folder(recordingFolderName(entry.filename))!
+                .file(entry.filename.replace(/\.csv$/i, '') + '.json', JSON.stringify(entry.acquisition, null, 2));
         }
         // Once each named file passes its own count and key checks, the
         // whole-store count also rules out recordings with no metadata.
@@ -288,7 +446,7 @@ const saveDataByFilename = async (db: IDBDatabase, filename: string, selectedCha
         if (!metadata) throw new Error(`No data found for '${filename}'.`);
         return readCSV(chunks, metadata, selectedChannels);
     });
-    return new Blob([csv], { type: "text/csv;charset=utf-8" });
+    return csv;
 };
 
 // Rename the files of one recording ("<base>.csv", "<base>-Accel.csv", ...)
@@ -300,7 +458,8 @@ const renameRecording = async (
     db: IDBDatabase,
     base: string,
     newBase: string,
-    files: string[]
+    files: string[],
+    owner?: string
 ): Promise<string[]> => {
     if (!base || !newBase || !Array.isArray(files)) throw new Error('The old and the new recording name are required.');
     if (base === newBase) return files;
@@ -310,6 +469,8 @@ const renameRecording = async (
         for (const filename of files) {
             if (!filename.startsWith(base)) throw new Error(`Invalid file for '${base}'.`);
             const file = await resultOf(metadata.get(filename));
+            if (file && (file.reservationId !== owner || (file.openRecording && file.openRecording !== owner)))
+                throw Error('Recording ownership changed. The original file was not renamed.');
             if (file) existing.set(filename, file);
         }
         if (!existing.size) throw new Error(`No recording named '${base}'.`);

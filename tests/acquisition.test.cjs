@@ -20,7 +20,7 @@ function mount(storage = new Map(), connected = false) {
     const mocks = { ...hooks, default: hooks, useTheme: () => ({}), useRouter: noop, jsx: noop, jsxs: noop,
         toast: { message: noop, error: assert.fail, success: noop } };
     const modules = {};
-    for (const name of ['bleRate.ts', 'bleNotifications.ts', 'filters.tsx', 'boards.ts']) {
+    for (const name of ['bandInfo.ts', 'bleRate.ts', 'bleNotifications.ts', 'filters.tsx', 'boards.ts']) {
         const mod = modules['./' + name.split('.')[0]] = {};
         new Function('exports', 'localStorage', compile(readFileSync('src/components/' + name, 'utf8')))(mod, {
             getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v),
@@ -34,9 +34,9 @@ function mount(storage = new Map(), connected = false) {
     const data = new Characteristic();
     const gatt = { connected: true, connect() { return this; }, disconnect: noop,
         getPrimaryService() { return this; },
-        getCharacteristic(id) { return id === ui.DATA_CHAR_UUID ? data : new Characteristic(); } };
+        getCharacteristic(id) { if (id === modules['./bandInfo'].INFO_UUID) throw new DOMException('legacy', 'NotFoundError'); return id === ui.DATA_CHAR_UUID ? data : new Characteristic(); } };
     const nav = { serial: { getPorts: () => [] }, wakeLock: { request: noop }, bluetooth: { requestDevice: () => ({ id: 'A', name: 'NPG', gatt }) } };
-    const rows = [], saved = [], rates = [], fft = [], mod = {};
+    const selections = [], rows = [], saved = [], rates = [], fft = [], mod = {};
     const clock = { time: 0, now() { return this.time; } };
     class Worker {
         addEventListener() {}
@@ -46,7 +46,7 @@ function mount(storage = new Map(), connected = false) {
         id => modules[id] ?? mocks, nav, Worker, noop, clock, {
             getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v),
         }, (fn, delay) => { if (delay <= 2000) fn(); }, { log: noop, warn: noop });
-    const ui = mod.default(new Proxy({ selectedChannels: [1], FFT: v => fft.push(v), datastream: row => rows.push(row),
+    const ui = mod.default(new Proxy({ selectedChannels: [1], setSelectedChannels: x => selections.push(x), FFT: v => fft.push(v), datastream: row => rows.push(row),
         setCurrentSamplingRate: r => rates.push(r) }, { get: (obj, k) => obj[k] ?? noop }));
     ui.mountedRef.current = true;
     let counter = 0;
@@ -60,7 +60,7 @@ function mount(storage = new Map(), connected = false) {
         }
         data.dispatchEvent(new Event('characteristicvaluechanged'));
     }
-    return { ui, clock, emit, rates, rows, saved, fft };
+    return { ui, clock, emit, rates, rows, saved, fft, selections };
 }
 
 test('startup recording stays raw through lock while live filters start on confirmation', async () => {
@@ -163,4 +163,20 @@ test('analysis views cannot consume a provisional display rate', () => {
     ui.samplingrateref.current = 125; // Actual 125 SPS is valid once confirmed.
     ui.switchToView('fft');
     assert.deepEqual(fft, [true]);
+});
+test('after WHORU upgrade a single matching PID preference, once, without overriding a full identity',async()=>{
+ const info={usbVendorId:0x303a,usbProductId:4097};
+ for(const known of [false,true]){
+    const old={deviceName:'NPG-LITE-6CH',usbProductId:4097,selectedChannels:[2,4,9]};
+    const store=new Map([['savedDevices',JSON.stringify(known?[old,{...old,...info,selectedChannels:[3]}]:[old])]]);
+    const {ui,selections}=mount(store); let first=true;
+    await ui.connectToDevice({getInfo:()=>info,open:async()=>{},readable:{getReader:()=>({read(){if(!first)return new Promise(()=>{});first=false;return {value:new TextEncoder().encode('NPG-LITE-6CH\n')}}})},writable:{getWriter:()=>({write:async()=>{}})}});
+    assert.deepEqual(selections,[known?[3]:[2,4]]);
+    assert.equal(JSON.parse(store.get('savedDevices')).filter(d=>d.usbVendorId===info.usbVendorId).length,1);
+ }
+});
+test('a port opened without a readable stream is closed on setup failure',async()=>{
+ const {ui}=mount();let closed=0;
+ await assert.rejects(ui.connectToDevice({getInfo:()=>({}),open:async()=>{},close:async()=>{closed++}}),/Failed to connect/);
+ assert.equal(closed,1);
 });
