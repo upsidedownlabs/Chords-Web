@@ -45,7 +45,7 @@ const Steps: React.FC = () => {
   };
 
   return (
-    <div className="flex flex-col flex-[1_1_0%] min-h-80 justify-center items-center gap-0 2xl:gap-2">
+    <div className="flex flex-col flex-[1_1_0%] min-h-0 justify-center items-center gap-0 2xl:gap-2">
       <div className="flex items-center justify-center text-sm sm:text-xl text-center">
         <span className="flex flex-row gap-2 mt-6">
           Click Connect For Board Connection.
@@ -60,7 +60,7 @@ const Steps: React.FC = () => {
           Official Documentation
         </Link>
       </div>
-      <div className="relative w-full max-w-7xl max-h-7xl 2xl:max-w-[195vh] overflow-x-auto">
+      <div className="relative w-full max-w-7xl 2xl:max-w-[195vh]">
         <Carousel
           opts={{
             align: "start",
@@ -71,7 +71,7 @@ const Steps: React.FC = () => {
             {carouselItems.map((item, index) => (
               <CarouselItem
                 key={index}
-                className="sm:basis-1/1 md:basis-1/4 lg:basis-1/4 xl:basis-1/4 2xl:basis-1/4"
+                className="basis-full sm:basis-1/2 md:basis-1/3 lg:basis-1/4"
               >
                 <div
                   onClick={() => handleImageClick(item)}
@@ -79,11 +79,10 @@ const Steps: React.FC = () => {
                 >
                   <Image
                     alt={item.title}
-                    width={1000}
-                    height={1500}
+                    width={2500}
+                    height={2389}
                     src={item.image}
-                    style={{ width: '100%', height: 'auto' }}
-                    className="rounded-xl xl:max-h-[70vh] lg:max-h-[70vh] 2xl:w-[70vh] w-full object-contain"
+                    className="mx-auto w-full max-w-[max(100px,calc((100dvh-15rem)*2500/2389))] h-auto rounded-xl object-contain"
                     priority={index < 4}
                     loading={index < 4 ? "eager" : undefined}
                   />
@@ -106,10 +105,9 @@ const Steps: React.FC = () => {
             <Image
               alt={selectedItem.title}
               src={selectedItem.image}
-              width={800}
-              height={800}
-              style={{ width: '100%', height: 'auto' }}
-              className="rounded-lg"
+              width={2500}
+              height={2389}
+              className="w-full h-auto max-h-[calc(100dvh-3rem)] object-contain rounded-lg"
             />
           </div>
         </div>

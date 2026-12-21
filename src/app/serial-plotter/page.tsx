@@ -388,7 +388,7 @@ const SerialPlotter = () => {
     };
 
     return (
-        <div className="w-full h-screen mx-auto border rounded-2xl shadow-xl flex flex-col gap- overflow-hidden px-4">
+        <div className="w-full h-screen mx-auto border shadow-xl flex flex-col overflow-hidden px-4">
             <Navbar />
 
             <div className="w-full flex flex-col gap-2 flex-grow overflow-hidden">
@@ -396,9 +396,9 @@ const SerialPlotter = () => {
                 {/* Plotter */}
                 {viewMode !== "monitor" && (
                     <div className="w-full flex flex-col flex-grow min-h-[40vh]">
-                        <div className="border rounded-xl shadow-lg bg-[#1a1a2e] p-2 w-full h-full flex flex-col">
+                        <div className="border shadow-lg bg-[#1a1a2e] p-2 w-full h-full flex flex-col">
                             <div className="canvas-container w-full h-full flex items-center justify-center overflow-hidden">
-                                <canvas ref={canvasRef} className="w-full h-full rounded-xl" />
+                                <canvas ref={canvasRef} className="w-full h-full" />
                             </div>
                         </div>
                     </div>
@@ -408,7 +408,7 @@ const SerialPlotter = () => {
                 {viewMode !== "plotter" && (
                     <div
                         ref={rawDataRef}
-                        className="w-full border rounded-xl shadow-lg bg-[#1a1a2e] text-white overflow-auto flex flex-col"
+                        className="w-full border shadow-lg bg-[#1a1a2e] text-white overflow-auto flex flex-col"
                         style={{
                             height: viewMode === "monitor" ? "calc(100vh - 100px)" : "35vh",
                             maxHeight: viewMode === "monitor" ? "calc(100vh - 100px)" : "35vh",
