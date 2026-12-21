@@ -77,16 +77,22 @@ export function createRateDetector(start: number, locked?: number, preview?: (ra
     };
 }
 
-// Device IDs are origin-scoped. Keep them local and never fall back to a
-// shared device name, including when storage is blocked by browser policy.
-export function cachedBleRate(id?: string): number {
+// Legacy NPG Lite BLE sketches advertise their channel layout but not SPS.
+// Both stock sketches sample at 500 SPS. This is a display hint, never a DSP clock.
+export function legacyLiteProfile(name: string) {
+    const match = /^NPG-Lite(-Band)?(?:-(3|6)CH)?(?::[0-9a-f]{2}:[0-9a-f]{2})?$/i.exec(name);
+    return match ? { band: !!match[1], rate: 500 } : undefined;
+}
+
+// Only a device ID may restore a previous measurement. Never key it by name.
+export function cachedBleRate(id?: string, fallback = 125): number {
     if (id) {
         try {
             const rate = Number(localStorage.getItem(`chords:ble-rate-v2:${id}`));
             if (Number.isSafeInteger(rate) && rate > 0) return rate;
         } catch { /* Storage is optional. */ }
     }
-    return 125;
+    return fallback;
 }
 
 export function rememberBleRate(id: string | undefined, rate: number): void {

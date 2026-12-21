@@ -5,8 +5,8 @@ import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { EXGFilter, Notch, HighPassFilter, isFilterAvailable } from './filters';
 import { INFO_UUID, readBandInfo, SESSION_UUID, sessionCharacteristic, BandSession, type BandTime, Delivery } from './bandInfo';
-import { BleNotifications } from './bleNotifications';
-import { cachedBleRate, createSignalMonitor, rememberBleRate } from './bleRate';
+import { BleNotifications, type StreamService } from './bleNotifications';
+import { legacyLiteProfile, cachedBleRate, createSignalMonitor, rememberBleRate } from './bleRate';
 import { MAX_REPFORGE_CHANNELS } from './RepForge';
 import { useTheme } from "next-themes";
 import { useRouter } from "next/navigation"; // Import useRouter
@@ -86,6 +86,7 @@ interface ConnectionProps {
     SetCurrentSnapshot: React.Dispatch<React.SetStateAction<number>>;
     currentSamplingRate: number;
     setRatePending: (pending: boolean) => void;
+    setSweepPending: (pending: boolean) => void;
     ratePending: boolean;
     setCurrentSamplingRate: React.Dispatch<React.SetStateAction<number>>;
     currentSnapshot: number;
@@ -141,6 +142,7 @@ const Connection: React.FC<ConnectionProps> = ({
     setTimeBase,
     currentSamplingRate,
     setRatePending,
+    setSweepPending,
     ratePending,
     setCurrentSamplingRate,
     accelstream,
@@ -174,7 +176,8 @@ const Connection: React.FC<ConnectionProps> = ({
     const [isEndTimePopoverOpen, setIsEndTimePopoverOpen] = useState(false);
     const [isAllEnabledChannelSelected, setIsAllEnabledChannelSelected] = useState(false);
     const [isSelectAllDisabled, setIsSelectAllDisabled] = useState(false);
-    const [recordingActive, setRecordingActive] = useState(false);
+    const [recordingMode, setRecordingMode] = useState<'raw' | 'filtered' | null>(null);
+    const recordingActive = recordingMode !== null;
     const [reserving, setReserving] = useState(false);
     const reservationRef = useRef<{ cancelled: boolean } | null>(null);
     const [isFilterPopoverOpen, setIsFilterPopoverOpen] = useState(false);
@@ -1241,7 +1244,7 @@ const Connection: React.FC<ConnectionProps> = ({
             setIsfftLoading(true);
             const nav = navigator as any;
             if (!nav.bluetooth?.requestDevice) {
-                toast.error("Web Bluetooth is unavailable. Open this page over HTTPS in a supported browser such as Chrome or Edge, or use USB serial.");
+                toast.error("Web Bluetooth is unavailable. Open this page over HTTPS, check your browser’s Bluetooth settings, or use USB serial.", { position: 'top-center' });
                 return;
             }
 
@@ -1252,26 +1255,28 @@ const Connection: React.FC<ConnectionProps> = ({
 
             if (!mountedRef.current) return;
 
-            const server = await device.gatt?.connect();
-            if (!server) return;
-
+            const server = device.gatt;
+            if (!server) throw new DOMException('No Bluetooth GATT support', 'NotSupportedError');
             stream = new BleNotifications(server);
-            if (!mountedRef.current) {
-                await stream.close();
-                return;
-            }
             bleRef.current = stream;
             resetPendingPlot();
-
-            const service = await server.getPrimaryService(SERVICE_UUID);
-            const controlChar = await service.getCharacteristic(CONTROL_CHAR_UUID);
-            const dataChar = await service.getCharacteristic(DATA_CHAR_UUID);
-            const info = await readBandInfo(() => service.getCharacteristic(INFO_UUID));
+            const onLinkLost = () => {
+                if (bleRef.current !== stream || !isDeviceConnectedRef.current) return;
+                if (activeConfigRef.current || isRecordingRef.current)
+                    setInterruption('Bluetooth disconnected. Check any recording for missing data.');
+                void disconnect();
+            };
+            await stream.connect(device, () => server.connect(), onLinkLost);
+            if (bleRef.current !== stream) return;
+            const service = await stream.wait<StreamService>(server.getPrimaryService(SERVICE_UUID));
+            const controlChar = await stream.wait(service.getCharacteristic(CONTROL_CHAR_UUID));
+            const dataChar = await stream.wait(service.getCharacteristic(DATA_CHAR_UUID));
+            const info = await stream.wait(readBandInfo(() => service.getCharacteristic(INFO_UUID)));
             if (bleRef.current !== stream) return;
             let signalRows = 0, motionRows = 0, windowStart: number | undefined;
             // Absence or an explicit low-MTU reply selects the older path;
             // a failed read must not start a second or ambiguous stream.
-            const enhanced = info ? await sessionCharacteristic(() => service.getCharacteristic(SESSION_UUID)) : null;
+            const enhanced = info ? await stream.wait(sessionCharacteristic(() => service.getCharacteristic(SESSION_UUID))) : null;
             if (bleRef.current !== stream) return;
             const tag = enhanced ? 1 + crypto.getRandomValues(new Uint8Array(1))[0] % 255 : 0;
             const session = info && enhanced ? new BandSession(tag, info.channels, info.signal, info.xyz) : null;
@@ -1284,7 +1289,9 @@ const Connection: React.FC<ConnectionProps> = ({
             setStreamWarning('');
             setBufferedBand?.(!!session);
             setInterruption('');
-            const imu = info?.xyz === 0 ? null : enhanced ?? await stream.subscribeIMU(
+            const legacy = info ? undefined : legacyLiteProfile(device.name || '');
+            // A stale GATT service must not turn a normal Lite into a Band.
+            const imu = info?.xyz === 0 || legacy?.band === false ? null : enhanced ?? await stream.subscribeIMU(
                 () => service.getCharacteristic(IMU_CHAR_UUID), event => {
                     if (bleRef.current !== stream) return;
                     const view = (event.target as BluetoothRemoteGATTCharacteristicExtended).value;
@@ -1303,18 +1310,18 @@ const Connection: React.FC<ConnectionProps> = ({
             if (info?.xyz && !imu) throw Error('Band reports motion but its characteristic is missing');
             updateDeviceConfiguration(info ? `NPG-Lite-Band-${info.channels}CH` : device.name || "");
 
-            // IMPORTANT: Wait for state updates to complete
-            if (!info) await new Promise(resolve => setTimeout(resolve, 100));
-            if (bleRef.current !== stream) return;
-
-            // Initialize filters with new channel count - use the updated value
+            // updateDeviceConfiguration writes the ref synchronously before START.
             const channelCount = deviceConfigRef.current.maxChannels;
             console.log("Initializing filters for", channelCount, "channels");
 
             // A validated Band is still a Band when its optional IMU is absent.
-            const bandProfile = !!info || imu !== null;
+            const bandProfile = !!info || (legacy?.band ?? imu !== null);
             resetSessionFilters(channelCount, bandProfile);
-            const initialRate = info?.signal ?? cachedBleRate(device.id);
+            const hint = info?.signal ?? cachedBleRate(device.id, legacy?.rate ?? 0);
+            const initialRate = hint || 125;
+            // A known display scale can wrap immediately while the independent
+            // measurement still protects filters and raw startup recordings.
+            setSweepPending(!hint);
             setBandMotionRate(info?.xyz ?? 0);
             if (info) setupBleFilters(channelCount, info.signal);
             // The device hint and early estimates are display scales only.
@@ -1326,7 +1333,7 @@ const Connection: React.FC<ConnectionProps> = ({
             // Try to get battery characteristic if device supports it
             if (deviceConfigRef.current.hasBattery && BATTERY_CHAR_UUID) {
                 try {
-                    const batteryChar = await service.getCharacteristic(BATTERY_CHAR_UUID);
+                    const batteryChar = await stream.wait(service.getCharacteristic(BATTERY_CHAR_UUID));
                     await stream.subscribe(batteryChar, (event) => {
                         const target = event.target as BluetoothRemoteGATTCharacteristicExtended;
                         if (target.value && target.value.byteLength === 1) {
@@ -1353,8 +1360,10 @@ const Connection: React.FC<ConnectionProps> = ({
             // not GATT setup or the completion of the START write.
             let lastData = lastMotion;
             let displayRate = initialRate;
-            const monitor = createSignalMonitor(undefined, rate => {
-                if (!info && Math.abs(rate - initialRate) > initialRate * 0.05) {
+            // Only an unknown device needs the short preview. Replace a known
+            // scale with a different rate only after sustained measurement.
+            const monitor = createSignalMonitor(undefined, hint ? undefined : rate => {
+                if (Math.abs(rate - initialRate) > initialRate * 0.05) {
                     displayRate = rate;
                     setCurrentSamplingRate(rate);
                 }
@@ -1435,18 +1444,8 @@ const Connection: React.FC<ConnectionProps> = ({
             });
             if (bleRef.current !== stream) return;
             const startWrite = controlChar.writeValue(new TextEncoder().encode(session ? `START2 ${tag}` : 'START'));
-            if (ack) {
-                let timer: ReturnType<typeof setTimeout> | undefined;
-                try {
-                    await Promise.race([Promise.all([startWrite, ack]), new Promise<never>((_, reject) => {
-                        timer = setTimeout(() => {
-                            reject(Error('CDP2 startup timed out'));
-                            // A stuck write also blocks queued unsubscribe requests.
-                            if (bleRef.current === stream && server.connected) server.disconnect();
-                        }, 3000);
-                    })]);
-                } finally { clearTimeout(timer); }
-            } else await startWrite;
+            await stream.wait(Promise.all([startWrite, ack]), 3000);
+            if (!server.connected) throw Error('Disconnected during START');
             if (bleRef.current !== stream) return;
             markRecordingRef.current = session ? () => controlChar.writeValue(new TextEncoder().encode(`MARK ${tag}`)) : null;
             imuCharRef.current = imu;
@@ -1483,8 +1482,7 @@ const Connection: React.FC<ConnectionProps> = ({
                 if (bleRef.current !== stream) return;
                 const now = arrivalTimeMs();
                 if (!server.connected || now - lastData >= 5000) {
-                    if (info) setInterruption('Band disconnected. Reconnect to start a new session. Check any recording for missing data.');
-                    void disconnect();
+                    onLinkLost();
                     return;
                 }
                 if (info) {
@@ -1515,12 +1513,27 @@ const Connection: React.FC<ConnectionProps> = ({
             console.log("Connected with", channelCount, "channels");
 
         } catch (error) {
-            if (stream && bleRef.current === stream) {
+            if (!stream) {
+                const name = error instanceof Error ? error.name : '';
+                // Chromium uses NotFoundError for both cancellation and an unavailable adapter.
+                const adapterMissing = error instanceof Error && /bluetooth adapter/i.test(error.message);
+                if (!mountedRef.current || name === 'AbortError' || (name === 'NotFoundError' && !adapterMissing)) return;
+                const blocked = ['SecurityError', 'NotAllowedError', 'NotSupportedError'].includes(name);
+                toast.error(blocked
+                    ? 'Bluetooth access is blocked or unavailable. Check Bluetooth permissions in your browser and system settings, or use USB serial.'
+                    : 'Could not open the Bluetooth device list. Check that Bluetooth is on and try again.',
+                    { position: 'top-center' });
+                return;
+            }
+            if (bleRef.current === stream) {
                 bleRef.current = null;
                 resetPendingPlot();
                 setRatePending(false);
                 imuCharRef.current = null;
                 setBatteryLevel(null);
+                activeConfigRef.current = null;
+                setBandMotionRate(0);
+                setBufferedBand?.(false);
                 await stream.close();
                 if (mountedRef.current) toast.error("BLE setup failed. Please reconnect the device.");
             }
@@ -1589,6 +1602,7 @@ const Connection: React.FC<ConnectionProps> = ({
             await bleClosing;
             if (!mountedRef.current) return;
             toast.message("Disconnected from device", {
+                position: 'top-center',
                 action: {
                     label: "Reconnect",
                     onClick: () => connectBLE(),
@@ -1852,7 +1866,7 @@ const Connection: React.FC<ConnectionProps> = ({
             recordingRowsRef.current = [];
             recordingStartTimeRef.current = wallTimeMs();
             setRecordingElapsedTime(0);
-            setRecordingActive(true);
+            setRecordingMode(recordRawRef.current ? 'raw' : 'filtered');
         }
     };
 
@@ -1863,7 +1877,7 @@ const Connection: React.FC<ConnectionProps> = ({
         markTimerRef.current = null;
         isRecordingRef.current = false;
         setRecordingElapsedTime(0);
-        setRecordingActive(false);
+        setRecordingMode(null);
         setIsDisplay(true);
 
         recordingStartTimeRef.current = 0;
@@ -2037,23 +2051,23 @@ const Connection: React.FC<ConnectionProps> = ({
         Object.values(appliedHPFiltersRef.current).some(mode => !isFilterAvailable('highpass', mode, currentSamplingRate))
     );
 
+    const warning = !isDeviceConnected ? interruption : [
+        !isSerial && (stall || streamWarning),
+        bypassed && 'Sample rate too low for a selected filter. That filter is bypassed.',
+    ].filter(Boolean).join(' ');
+    useEffect(() => {
+        if (!warning) return;
+        const id = toast.warning(warning, { id: 'stream-warning', position: 'top-center' });
+        return () => { toast.dismiss(id); };
+    }, [warning]);
+
     return (
-        <div data-stream-dock className="stream-surface flex-none min-w-0 p-2">
-            {!isDeviceConnected && interruption && <div role="alert" className="text-center text-xs pb-1">{interruption}</div>}
-            {isDeviceConnected && (
-                <div role="status" className="text-center text-xs text-muted-foreground pb-2 empty:hidden">
-                    {[
-                        !isSerial && (stall || streamWarning),
-                        ratePending && 'Estimating sample rate… Live filters paused.',
-                        recordingActive && recordRawRef.current && 'Recording unfiltered signal.',
-                        bypassed && 'Sample rate too low for a selected filter. That filter is bypassed.',
-                    ].filter(Boolean).join(' · ')}
-                </div>
-            )}
+        <div data-stream-dock className="flex-none min-w-0">
             <div className="flex flex-wrap items-center justify-center gap-2">
                 {recordingActive && (
                     <div className="flex flex-wrap justify-center items-center gap-2 min-w-0">
-                        <span role="timer" aria-label="Recording duration" className="flex items-center gap-2 text-sm font-medium tabular-nums px-1">
+                        <span role="timer" aria-label="Recording duration"
+                            title={recordingMode === 'raw' ? 'Recording unfiltered signal' : undefined} className="flex items-center gap-2 text-sm font-medium tabular-nums px-1">
                             <span className="h-2 w-2 rounded-full bg-red-500" />
                             {formatTime(recordingElapsedTime)}
                         </span>
@@ -2216,7 +2230,8 @@ const Connection: React.FC<ConnectionProps> = ({
 
                 {!isDeviceConnected && (
                     <Button
-                        className="flex items-center gap-1 py-2 px-4 rounded-xl font-semibold"
+                        aria-label="Serial Wizard"
+                        className="flex items-center gap-1 py-2 px-4 rounded-none font-semibold"
                         onClick={() => {
                             localStorage.setItem("autoConnectSerial", "true"); // Auto-connect flag
                             router.push("/serial-plotter");

@@ -72,18 +72,19 @@ function mount(storage = new Map(), { serial, scheduleTimeout = setTimeout } = {
             return new Characteristic();
         },
     };
-    const device = { id: 'test-id', name: 'NPG', gatt: server };
+    const device = Object.assign(new EventTarget(), { id: 'test-id', name: 'NPG', gatt: server });
     const bluetooth = { picks: 0, async requestDevice() { this.picks++; return device; } };
     const mod = {};
-    const code = compile(body + `return { isBand, streamWarning, handlecustomTimeInputSet, connectBLE, disconnect, reconnectAfterFlash, isLoading, isfftLoading, bleRef, IMU_CHAR_UUID, DATA_CHAR_UUID, CONTROL_CHAR_UUID, formatPortInfo,
+    const code = compile(body + `return { isBand, interruption, streamWarning, handlecustomTimeInputSet, connectBLE, disconnect, reconnectAfterFlash, isLoading, isfftLoading, bleRef, IMU_CHAR_UUID, DATA_CHAR_UUID, CONTROL_CHAR_UUID, formatPortInfo,
         appliedEXGFiltersRef, appliedHPFiltersRef, appliedFiltersRef, removeHPFFromAllChannels,
         readData, readerRef, isDeviceConnectedRef, maxCanvasElementCountRef }; }; export default Connection;`);
     const nav = { bluetooth, serial };
     new Function('exports', 'require', 'navigator', 'Worker', 'setInterval', 'performance', 'setTimeout', code)(mod,
         id => id === './bandInfo' ? info : id === './bleNotifications' ? ble : id === './bleRate' ? rate : mocks, nav,
         class { postMessage() {} addEventListener() {} }, fn => { timers.push(fn); }, clock, scheduleTimeout);
-    const resets = [];
+    const resets = [], panels = [], sweeps = [];
     const render = () => { stateIndex = 0; effects.length = 0; return mod.default(new Proxy({ selectedChannels: [1], datastream: row => rows.push(row),
+        Accel: enabled => panels.push(enabled), setSweepPending: value => sweeps.push(value),
         resetPendingPlot: () => resets.push(rows.length),
         setCurrentSamplingRate: r => rates.push(r), setRatePending: v => pending.push(v) }, { get: (obj, k) => obj[k] ?? noop })); };
     const ui = render();
@@ -92,7 +93,7 @@ function mount(storage = new Map(), { serial, scheduleTimeout = setTimeout } = {
         const { isLoading, isfftLoading } = render();
         return { serial: isLoading, ble: isfftLoading };
     };
-    return { ui, render, bluetooth, server, device, unmount, clock, emit, rates, pending, errors, rows, timers, nav, loading, resets };
+    return { ui, render, bluetooth, server, device, unmount, clock, emit, rates, pending, errors, rows, timers, nav, loading, resets, panels, sweeps };
 }
 
 test('Band INFO overrides name and cached rate before START, and resists throughput changes', async () => {
@@ -124,6 +125,77 @@ test('pending display rows are cleared before the first notification and after d
     assert.deepEqual(resets, [0]);
     await ui.disconnect();
     assert.deepEqual(resets, [0, rows.length]);
+});
+
+test('loss before GATT connect resolves releases setup and retires the pending attempt', async () => {
+    const {ui,device,server,bluetooth,loading}=mount();
+    const pending=deferred(), started=deferred();
+    const connect=server.connect;
+    server.connect=()=>{started.resolve();return pending.promise;};
+    const setup=ui.connectBLE();await started.promise;
+    device.dispatchEvent(new Event('gattserverdisconnected'));
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(loading().ble,false);
+    server.connect=connect;
+    await ui.connectBLE();pending.resolve(server);await setup;
+    assert.equal(bluetooth.picks,2);assert.equal(server.connected,true);
+    await ui.disconnect();
+});
+
+test('a hung legacy START has a deadline even without a disconnect event', async () => {
+    const {ui,server,bluetooth,loading}=mount();
+    const lookup=server.getCharacteristic.bind(server);
+    server.getCharacteristic=uuid=>uuid===ui.CONTROL_CHAR_UUID ? {writeValue:()=>new Promise(()=>{})} : lookup(uuid);
+    await ui.connectBLE();
+    assert.equal(loading().ble,false);
+    assert.equal(server.connected,false);
+    server.getCharacteristic=lookup;
+    await ui.connectBLE();assert.equal(bluetooth.picks,2);
+    await ui.disconnect();
+});
+
+test('power loss while legacy START hangs releases the picker and ignores the late write', async () => {
+    const {ui,server,device,bluetooth,loading}=mount();
+    const write=deferred(), pending=deferred();
+    const lookup=server.getCharacteristic.bind(server);
+    server.getCharacteristic=uuid=>uuid===ui.CONTROL_CHAR_UUID ? {writeValue(){pending.resolve();return write.promise;}} : lookup(uuid);
+    const setup=ui.connectBLE();
+    await pending.promise;
+    server.connected=false;
+    device.dispatchEvent(new Event('gattserverdisconnected'));
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(loading().ble,false);
+    server.getCharacteristic=lookup;
+    await ui.connectBLE();
+    write.resolve(); await setup;
+    assert.equal(bluetooth.picks,2);
+    assert.equal(server.connected,true);
+    await ui.disconnect();
+});
+
+test('power-off during streaming releases the device without a watchdog tick',async()=>{
+    const {ui,server,device,bluetooth,render}=mount();
+    device.info='4348010102000100f40164000c020700070091ca';
+    await ui.connectBLE(); server.connected=false;
+    device.dispatchEvent(new Event('gattserverdisconnected'));
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(ui.bleRef.current,null);
+    assert.match(render().interruption,/missing data/);
+    await ui.connectBLE();assert.equal(bluetooth.picks,2);
+    await ui.disconnect();
+});
+
+test('known legacy Lite and Band start at nominal rate and revalidate modified firmware',async()=>{
+    for(const name of ['NPG-Lite-3CH:AB:CD','NPG-Lite-Band-3CH:AB:CD']) {
+        const {ui,device,rates,pending,emit,clock,panels,sweeps}=mount();device.name=name;
+        await ui.connectBLE();
+        assert.deepEqual(rates,[500]);assert.equal(pending.at(-1),true);
+        assert.equal(panels.at(-1),name.includes('Band'));
+        assert.equal(sweeps.at(-1),false,'known rate wraps before DSP confirmation');
+        for(let i=1;i<=420;i++){clock.time=i*10;emit();}
+        assert.equal(rates.at(-1),1000);assert.equal(pending.at(-1),false);
+        await ui.disconnect();
+    }
 });
 
 test('a confirmed GATT disconnect does not wait for the silence timeout', async () => {
@@ -274,11 +346,59 @@ test('brief silence is recoverable; an expired BLE timer cannot close a later se
     await ui.disconnect();
 });
 
+for (const name of ['SecurityError', 'NotAllowedError', 'NotSupportedError', 'NotFoundError', 'AbortError']) {
+    test(`BLE chooser ${name}: show guidance only for blocked access and allow retry`, async () => {
+        const { ui, bluetooth, errors, loading, device, server } = mount();
+        bluetooth.requestDevice = async () => { throw new DOMException(name === 'NotFoundError' ? 'User cancelled the requestDevice() chooser.' : 'chooser failed', name); };
+        await ui.connectBLE();
+        if (name === 'NotFoundError' || name === 'AbortError') assert.deepEqual(errors, []);
+        else {
+            assert.equal(errors.length, 1);
+            assert.match(errors[0], /Bluetooth.*(settings|permissions).*USB/i);
+        }
+        assert.equal(loading().ble, false);
+        bluetooth.requestDevice = async () => device;
+        await ui.connectBLE();
+        assert.ok(server.connected);
+        await ui.disconnect();
+    });
+}
+
+test('an unavailable Bluetooth adapter is not a cancelled chooser', async () => {
+    const { ui, bluetooth, errors, loading, device, server } = mount();
+    bluetooth.requestDevice = async () => { throw new DOMException('Bluetooth adapter not available.', 'NotFoundError'); };
+    await ui.connectBLE();
+    assert.match(errors[0], /Bluetooth.*on/i);
+    assert.equal(loading().ble, false);
+    bluetooth.requestDevice = async () => device;
+    await ui.connectBLE();
+    assert.ok(server.connected);
+    await ui.disconnect();
+});
+
 test('missing Web Bluetooth shows actionable guidance', async () => {
     const { ui, nav, errors } = mount();
     delete nav.bluetooth;
     await ui.connectBLE();
     assert.match(errors[0], /Bluetooth.*HTTPS/i);
+});
+
+test('a verified device cache restores the legacy plot rate before the first row', async () => {
+    const {ui,device,rates,sweeps}=mount(new Map([['chords:ble-rate-v2:test-id','1000']]));
+    device.name='NPG-Lite-Band-3CH:12:34';
+    await ui.connectBLE();assert.deepEqual(rates,[1000]);assert.equal(sweeps.at(-1),false);
+    await ui.disconnect();
+});
+
+test('short delivery slowdowns cannot override a known legacy chart scale', async () => {
+    for (const name of ['NPG-Lite-3CH:10:AB', 'NPG-Lite-Band-3CH:12:CD']) {
+        const { ui, device, rates, clock, emit } = mount();
+        device.name = name;
+        await ui.connectBLE();
+        for (let i = 1; i <= 8; i++) { clock.time = i * 65; emit(10); }
+        assert.deepEqual(rates, [500]);
+        await ui.disconnect();
+    }
 });
 
 test('rapid preview changes the provisional timebase once without persisting it', async () => {
@@ -316,6 +436,17 @@ test('blocked storage and missing IDs do not break acquisition or share a cache'
         assert.deepEqual(rates, [125, 250]);
         assert.equal(pending.at(-1), false);
         if (storage instanceof Map) assert.equal(storage.size, 0);
+        await ui.disconnect();
+    }
+});
+test('normal NPG Lite ignores a stale IMU service and does not adopt Band filters', async () => {
+    const {ui,device,render,panels}=mount();
+    for (const n of [3,6]) {
+        device.name=`NPG-Lite-${n}CH:AB:CD`;
+        await ui.connectBLE();
+        assert.equal(panels.at(-1),false);
+        assert.equal(render().isBand,false);
+        assert.deepEqual(ui.appliedEXGFiltersRef.current,{});
         await ui.disconnect();
     }
 });

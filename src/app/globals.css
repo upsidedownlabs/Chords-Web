@@ -221,7 +221,7 @@
   background-color: hsl(var(--muted));
   color: hsl(var(--foreground));
 }
-[data-stream-tools] > button { border-radius: 7px; }
+[data-stream-tools] > button:not(.rounded-none) { border-radius: 7px; }
 .stream-playback button { border-radius: 0; }
 [data-stream-tools] > button:is(:hover, [data-state='open']),
 .stream-playback button:hover { background-color: hsl(var(--border)); }

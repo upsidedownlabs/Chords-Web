@@ -30,6 +30,7 @@ const DataPass = () => {
   const [canvasCount, setCanvasCount] = useState<number>(1); // Number of canvases
   const [timeBase, setTimeBase] = useState<number>(4); // To track the current index to show
   const [ratePending, setRatePending] = useState(false);
+  const [sweepPending, setSweepPending] = useState(true);
   const [currentSamplingRate, setCurrentSamplingRate] = useState<number>(0);
   const [channelCount, setChannelCount] = useState<number>(1); // Number of channels
   const canvasRef = useRef<any>(null); // Create a ref for the Canvas component
@@ -136,7 +137,7 @@ const DataPass = () => {
           selectedChannels={selectedChannels}
           timeBase={timeBase}
           currentSamplingRate={currentSamplingRate}
-          ratePending={ratePending}
+          ratePending={ratePending && sweepPending}
           bandMotionRate={bandMotionRate}
           bufferedBand={bufferedBand}
           accelEnabled={accelAvailable}
@@ -203,6 +204,7 @@ const DataPass = () => {
         setSelectedChannels={setSelectedChannels}
         timeBase={timeBase}
         setRatePending={setRatePending}
+        setSweepPending={setSweepPending}
         ratePending={ratePending}
         setCurrentSamplingRate={setCurrentSamplingRate}
         currentSamplingRate={currentSamplingRate}
