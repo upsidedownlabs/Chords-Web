@@ -1,16 +1,17 @@
 import React, {
-    useEffect,
+    useEffectEvent,
+    useLayoutEffect,
     useRef,
-    useState,
-    useCallback,
     useImperativeHandle,
     forwardRef,
 } from "react";
-import { captureLines, restoreLines, type FrozenLines } from "./frozenPlot";
 import { useTheme } from "next-themes";
 import { BitSelection } from "./DataPass";
-import { WebglPlot, ColorRGBA, WebglLine } from "webgl-plot";
-import { lightThemeColors, darkThemeColors } from "./Colors";
+import { WebglPlot, ColorRGBA, WebglLine, WebglSquare } from "webgl-plot";
+import { lightThemeColors, darkThemeColors, accelThemeColors } from "./Colors";
+
+import { BandTimeline, type BandPoint } from "./bandTimeline";
+import { Sweep, AccelClock, ACCEL_DISPLAY_RANGE_G, type ImuRow } from "./plotTiming";
 
 interface CanvasProps {
     pauseRef: React.RefObject<boolean>;
@@ -20,23 +21,85 @@ interface CanvasProps {
     selectedChannels: number[];
     timeBase?: number;
     currentSamplingRate: number;
+    ratePending?: boolean;
+    advanceFrame?: (time: number) => void;
     Zoom: number;
     currentSnapshot: number;
     snapShotRef: React.MutableRefObject<boolean[]>;
+    bandMotionRate?: number;
+    bufferedBand?: boolean;
+    accelEnabled?: boolean; // show the accelerometer panel (NPG Lite Band)
+}
+
+type PlotCanvas = { canvas: HTMLCanvasElement; plot: WebglPlot };
+type SignalPlot = PlotCanvas & { line: WebglLine; marker: WebglSquare };
+
+// Keep the line and its GL buffer attached. Only the draw count and the X
+// transform change on most provisional ticks; grow CPU storage geometrically.
+function fitLine(line: WebglLine, points: number) {
+    if (line.numPoints < points) {
+        const storage = new Float32Array(2 * Math.max(points, line.numPoints * 2));
+        storage.set(line.xy);
+        line.xy = storage;
+        line.numPoints = storage.length / 2;
+        for (let i = line.webglNumPoints; i < line.numPoints; i++) {
+            line.setX(i, i);
+            line.setY(i, NaN);
+        }
+    }
+    line.webglNumPoints = points;
+    line.scaleX = 2 / points;
+    line.offsetX = -1;
+}
+
+// Render each acquired vertex at its timestamp. A separator breaks the line
+// at a counter gap or wrap; no missing point is replaced by a held reading.
+function paintTrack(line: WebglLine, live: BandPoint[], old: BandPoint[],
+    from: number, span: number, channel: number, divisor = 1) {
+    let n = 0;
+    line.scaleX = 2 / span;
+    line.offsetX = -1;
+    const add = (x: number, y: number) => {
+        if (n >= line.numPoints) {
+            const grown = new Float32Array(line.xy.length * 2);
+            grown.set(line.xy);
+            line.xy = grown;
+            line.numPoints = grown.length / 2;
+        }
+        line.setX(n, x);
+        line.setY(n++, y);
+    };
+    const segment = (rows: BandPoint[], origin: number) => {
+        for (let i = 0; i < rows.length; i++) {
+            const point = rows[i];
+            const x = point.time - origin;
+            if (point.gap && i) add(x, NaN);
+            add(x, point.row[channel] / divisor);
+        }
+    };
+    segment(live, from);
+    const head = n ? n - 1 : undefined;
+    if (n && old.length) add(0, NaN);
+    segment(old, from - span);
+    line.webglNumPoints = n;
+    return head;
 }
 
 const Canvas = forwardRef(
     (
         {
             pauseRef,
-            selectedBits,
-            canvasCount = 6, // default value in case not provided
+            isDisplay,
             timeBase = 4,
             currentSamplingRate,
+            ratePending = false,
+            advanceFrame,
             Zoom,
             selectedChannels,
             currentSnapshot,
             snapShotRef,
+            accelEnabled = false,
+            bandMotionRate = 0, bufferedBand = false,
         }: CanvasProps,
         ref
     ) => {
@@ -46,148 +109,164 @@ const Canvas = forwardRef(
         // below would then be false even on a dark system, leaving the
         // WebGL-drawn lines/grid in light colors against a dark page.
         const { resolvedTheme: theme } = useTheme();
-        const previousCounterRef = useRef<number | null>(null); // Variable to store the previous counter value for loss detection
         const canvasContainerRef = useRef<HTMLDivElement>(null);
-        const [numChannels, setNumChannels] = useState<number>(selectedChannels.length);
-        const dataPointCountRef = useRef<number>(2000); // To track the calculated value
-        const [canvasElements, setCanvasElements] = useState<HTMLCanvasElement[]>([]);
-        const [wglPlots, setWglPlots] = useState<WebglPlot[]>([]);
-        const [lines, setLines] = useState<WebglLine[]>([]);
-        const linesRef = useRef<WebglLine[]>([]);
-        const frozenLinesRef = useRef<FrozenLines | null>(null); // screen at the moment of pausing
-        const [samplingRate, setSamplingRate] = useState<number>(500);
-        const sweepPositions = useRef<number[]>(new Array(6).fill(0)); // Array for sweep positions
-        const currentSweepPos = useRef<number[]>(new Array(6).fill(0)); // Array for sweep positions
-        const array3DRef = useRef<number[][][]>(
-            Array.from({ length: 6 }, () =>
-                Array.from({ length: 6 }, () => Array())
-            )
-        );
-        const selectedChannelsRef = useRef(selectedChannels);
-        const activeBufferIndexRef = useRef(0); // Initialize useRef with 0
-        const dataIndicesRef = useRef<number[]>([]);  // Ref to store data indices
+        const accelContainerRef = useRef<HTMLDivElement>(null);
+        const plots = useRef<SignalPlot[]>([]);
+        const accelPlot = useRef<PlotCanvas | null>(null);
+        const accelLinesRef = useRef<WebglLine[]>([]);
+        const accelClock = useRef(new AccelClock(bandMotionRate));
+        const sweep = useRef<Sweep | null>(null);
+        const timeline = useRef<BandTimeline | null>(null);
+        const paired = accelEnabled && bandMotionRate > 0 && currentSamplingRate > 0 && !ratePending;
+        // The connection supplies the cold-start scale, cached hint or measured
+        // rate. Pending means keep every row, not reset the scale to 125.
+        const points = Math.max(2, Math.round(currentSamplingRate * timeBase));
+        const channelKey = selectedChannels.join(",");
+        const widestBleWindow = Math.max(points, Math.round(1000 * timeBase));
 
-        //select point
-        const getpoints = useCallback((bits: BitSelection): number => {
-            switch (bits) {
-                case 10:
-                    return 250;
-                case 12:
-                case 14:
-                case 16:
-                    return 500;
-                default:
-                    return 500; // Default fallback
+        const source = useRef({ channelKey, snapShotRef, accelEnabled, bandMotionRate, currentSamplingRate });
+        useLayoutEffect(() => {
+            // Strict Mode can replay mount effects after the parent has already
+            // delivered startup rows. Only reset when the source really changes.
+            const last = source.current;
+            if (!paired) timeline.current = null;
+            else if (!timeline.current || last.currentSamplingRate !== currentSamplingRate || last.bandMotionRate !== bandMotionRate) {
+                timeline.current = new BandTimeline(currentSamplingRate, bandMotionRate);
             }
-        }, []);
-
-        useEffect(() => {
-            selectedChannelsRef.current = selectedChannels;
-            dataPointCountRef.current = (currentSamplingRate * timeBase);
-
-            // Any change to which channels are selected (not just how many),
-            // or to the window size (timeBase / sampling rate), invalidates
-            // every buffered snapshot: a slot may hold data for a channel
-            // that's no longer shown, line up with the wrong index (e.g.
-            // swapping CH1 for CH3 while keeping the count at 2), or be sized
-            // for a different window length than buffers filled afterward.
-            // Reset all 6 buffers so pause/rewind never mixes stale or
-            // mismatched-length data into the "previous windows" view.
-            for (let bufferIndex = 0; bufferIndex < 6; bufferIndex++) {
-                array3DRef.current[bufferIndex] = Array.from(
-                    { length: selectedChannels.length },
-                    () => []
-                );
-                snapShotRef.current[bufferIndex] = false;
+            if (!sweep.current || last.channelKey !== channelKey || last.snapShotRef !== snapShotRef) {
+                sweep.current = new Sweep(points, snapShotRef.current, ratePending);
+            } else {
+                sweep.current.reframe(points, ratePending);
             }
-            activeBufferIndexRef.current = 0;
-            dataIndicesRef.current = [];
-        }, [selectedChannels, timeBase, currentSamplingRate, snapShotRef]);
+            if (last.accelEnabled !== accelEnabled || last.bandMotionRate !== bandMotionRate) accelClock.current = new AccelClock(bandMotionRate);
+            source.current = { channelKey, snapShotRef, accelEnabled, bandMotionRate, currentSamplingRate };
+        }, [points, ratePending, channelKey, snapShotRef, accelEnabled, bandMotionRate, currentSamplingRate, paired]);
+        useLayoutEffect(() => {
+            if (timeline.current) timeline.current.buffered = bufferedBand;
+        }, [paired, currentSamplingRate, bandMotionRate, bufferedBand]);
 
-        const processIncomingData = (incomingData: number[]) => {
-            // Ensure we have valid references
-            if (!selectedChannelsRef.current || !array3DRef.current) return;
-
-            const currentBuffer = array3DRef.current[activeBufferIndexRef.current];
-            if (!currentBuffer) return;
-
-            // Process incoming data for each selected channel
-            selectedChannelsRef.current.forEach((channelNumber, i) => {
-                // Ensure currentBuffer[i] exists
-                if (!currentBuffer[i]) {
-                    currentBuffer[i] = [];
-                }
-
-                // Clear buffer if needed
-                if (currentBuffer[i].length >= dataPointCountRef.current ||
-                    (!pauseRef.current && currentBuffer[i].length < dataPointCountRef.current)) {
-                    currentBuffer[i] = [];
-                }
-
-                // Safely access incoming data
-                if (channelNumber >= 0 && channelNumber < incomingData.length) {
-                    currentBuffer[i].push(incomingData[channelNumber]);
-                } else {
-                    console.warn(`Invalid channel number ${channelNumber} or missing data`);
-                    currentBuffer[i].push(0); // Push default value if data is missing
-                }
-            });
-
-            // Update snapshot and buffer index when data is ready
-            if (currentBuffer[0] && currentBuffer[0].length >= dataPointCountRef.current) {
-                snapShotRef.current[activeBufferIndexRef.current] = true;
-                activeBufferIndexRef.current = (activeBufferIndexRef.current + 1) % 6;
-                snapShotRef.current[activeBufferIndexRef.current] = false;
-            }
-
-            // Update data indices for referencing past buffers
-            dataIndicesRef.current = Array.from(
-                { length: 5 },
-                (_, i) => (activeBufferIndexRef.current - i + 5) % 6
-            );
+        const writePoint = (position: number, row?: number[]) => {
+            plots.current.forEach(({ line }, i) => line.setY(position, row?.[i] ?? NaN));
+            accelLinesRef.current.forEach((line, i) => line.setY(position, row?.[selectedChannels.length + i] ?? NaN));
         };
 
-        useEffect(() => {
-            setNumChannels(selectedChannels.length);
-        }, [selectedChannels]);
+        const fitLines = (size: number) => {
+            plots.current.forEach(({ line }) => fitLine(line, size));
+            accelLinesRef.current.forEach(line => fitLine(line, size));
+        };
 
-
-        useEffect(() => {
-            // Reset when timeBase changes
-            currentSweepPos.current = new Array(numChannels).fill(0);
-            sweepPositions.current = new Array(numChannels).fill(0);
-        }, [timeBase, theme, selectedChannels]); // plots are rebuilt: restart the sweep from the left
+        const repaint = () => {
+            const live = sweep.current;
+            if (!live) return;
+            fitLines(live.points);
+            const snapshot = !pauseRef.current && snapShotRef.current[currentSnapshot - 1]
+                ? currentSnapshot : 0;
+            for (let p = 0; p < live.points; p++) writePoint(p, live.at(snapshot, p));
+        };
 
         useImperativeHandle(
             ref,
             () => ({
-                updateData(data: number[]) {
-                    // Reset the sweep positions if the number of channels has changed
-                    // (not on pause: resuming continues from the frozen cursor)
-                    if (currentSweepPos.current.length !== numChannels) {
-                        currentSweepPos.current = new Array(numChannels).fill(0);
-                        sweepPositions.current = new Array(numChannels).fill(0);
+                updateData(data: number[], arrival = performance.now(), batch = 1, last = true) {
+                    if (!pauseRef.current || currentSamplingRate <= 0) return;
+                    if (timeline.current) return timeline.current.signal(data, arrival, batch, last);
+                    const live = sweep.current;
+                    if (!live) return;
+                    live.push(data, selectedChannels,
+                        () => accelEnabled ? accelClock.current.tick(currentSamplingRate, ratePending) : null,
+                        (position, row) => {
+                            if (live.expanding && position >= points) fitLines(live.points);
+                            writePoint(position, row);
+                            // Open the full gap on wrap; then advance its far edge.
+                            if (position === 0) {
+                                for (let i = 1; i < live.gapWidth; i++) writePoint(i);
+                            }
+                            if (position + live.gapWidth < live.points) writePoint(position + live.gapWidth);
+                        });
+                    // If detection stalls indefinitely, bound storage after a live
+                    // window plus five snapshots at the highest supported BLE rate.
+                    if (live.expanding && live.points >= 6 * widestBleWindow) {
+                        live.reframe(widestBleWindow, false);
+                        repaint();
                     }
-
-                    if (pauseRef.current) {
-                        processIncomingData(data);
-                        updatePlots(data, Zoom);
-                    }
-                    if (previousCounterRef.current !== null) {
-                        // If there was a previous counter value
-                        const expectedCounter: number = (previousCounterRef.current + 1) % 256; // Calculate the expected counter value
-                        if (data[0] !== expectedCounter) {
-                            // Check for data loss by comparing the current counter with the expected counter
-                            console.warn(
-                                `Data loss detected in canvas! Previous counter: ${previousCounterRef.current}, Current counter: ${data[0]}`
-                            );
-                        }
-                    }
-                    previousCounterRef.current = data[0]; // Update the previous counter with the current counter
                 },
-            }),
-            [Zoom, numChannels, timeBase]
+                updateAccel(rows: ImuRow[], arrival = performance.now()) {
+                    if (!accelEnabled || !pauseRef.current || !rows.length) return;
+                    if (timeline.current) return timeline.current.motion(rows, arrival);
+                    const dropped = accelClock.current.receive(rows, arrival);
+                    if (dropped) console.warn(`ACCEL plot skipped ${dropped} queued readings; raw recording unaffected`);
+                },
+            })
         );
+
+        // Match both plots in screen pixels, not divisions per panel. The
+        // shorter motion plot keeps a major line at zero without stretching cells.
+        const motionGrid = useRef<HTMLDivElement | null>(null);
+        const fillGrid = (grid: HTMLDivElement, panel: HTMLDivElement) => {
+            grid.replaceChildren();
+            const major = theme === "dark" ? "0.2" : "0.4";
+            const minor = theme === "dark" ? "0.05" : "0.1";
+            const add = (vertical: boolean, position: string, index: number) => {
+                const line = document.createElement("div");
+                line.className = "absolute bg-[rgb(128,128,128)]";
+                line.style.width = vertical ? "1px" : "100%";
+                line.style.height = vertical ? "100%" : "1px";
+                line.style[vertical ? "left" : "top"] = position;
+                line.style.opacity = index % 5 === 0 ? major : minor;
+                grid.appendChild(line);
+            };
+            const divisions = timeBase / 0.04;
+            for (let i=1; i<divisions; i++) add(true, `${(i*100/divisions).toFixed(3)}%`, i);
+            const pitch = (canvasContainerRef.current?.clientHeight || 0) / 50;
+            if (!pitch || !panel.clientHeight) return;
+            const half = panel.clientHeight / 2;
+            const limit = Math.ceil(half / pitch);
+            for (let i=1-limit; i<limit; i++) {
+                add(false, `${((half+i*pitch)*100/panel.clientHeight).toFixed(3)}%`, i);
+            }
+        };
+        const resizeMotionGrid = useEffectEvent(() => {
+            if (motionGrid.current && accelContainerRef.current) fillGrid(motionGrid.current, accelContainerRef.current);
+        });
+        const createGrid = (panel: HTMLDivElement) => {
+            const grid = document.createElement("div");
+            grid.className = "absolute inset-0 pointer-events-none overflow-hidden";
+            fillGrid(grid, panel);
+            if (panel === accelContainerRef.current) motionGrid.current = grid;
+            return grid;
+        };
+
+        const createAccelCanvas = () => {
+            const container = accelContainerRef.current;
+            accelLinesRef.current = [];
+            accelPlot.current = null;
+            if (!container) return;
+
+            container.querySelectorAll("canvas").forEach((c) => {
+                c.getContext("webgl")?.getExtension("WEBGL_lose_context")?.loseContext();
+            });
+            container.replaceChildren();
+
+            container.appendChild(createGrid(container));
+
+            const canvas = document.createElement("canvas");
+            canvas.width = container.clientWidth;
+            canvas.height = container.clientHeight;
+            canvas.className = "w-full h-full block rounded-xl";
+            container.appendChild(canvas);
+
+            const wglp = new WebglPlot(canvas);
+            const motionPoints = paired ? Math.max(2, Math.round(bandMotionRate * timeBase)) : points;
+            const palette = accelThemeColors[theme === "dark" ? "dark" : "light"];
+            const lines = palette.map((hex) => {
+                const line = new WebglLine(hexToColor(hex, theme), motionPoints);
+                line.lineSpaceX(0, 1);
+                wglp.addLine(line);
+                return line;
+            });
+            accelPlot.current = { canvas, plot: wglp };
+            accelLinesRef.current = lines;
+        };
 
         const createCanvasElements = () => {
             const container = canvasContainerRef.current;
@@ -195,62 +274,13 @@ const Canvas = forwardRef(
                 return; // Exit if the ref is null
             }
 
-            currentSweepPos.current = new Array(numChannels).fill(0);
-            sweepPositions.current = new Array(numChannels).fill(0);
+            container.querySelectorAll("canvas").forEach(c => {
+                c.getContext("webgl")?.getExtension("WEBGL_lose_context")?.loseContext();
+            });
+            container.replaceChildren();
+            const newWglPlots: SignalPlot[] = [];
 
-            // Clear existing child elements
-            while (container.firstChild) {
-                const firstChild = container.firstChild;
-                if (firstChild instanceof HTMLCanvasElement) {
-                    const gl = firstChild.getContext("webgl");
-                    if (gl) {
-                        const loseContext = gl.getExtension("WEBGL_lose_context");
-                        if (loseContext) {
-                            loseContext.loseContext();
-                        }
-                    }
-                }
-                container.removeChild(firstChild);
-            }
-
-            setCanvasElements([]);
-            setWglPlots([]);
-            linesRef.current = [];
-            const newcanvasElements: HTMLCanvasElement[] = [];
-            const newWglPlots: WebglPlot[] = [];
-            const newLines: WebglLine[] = [];
-
-            // Create grid lines
-            const canvasWrapper = document.createElement("div");
-            canvasWrapper.className = "absolute inset-0";
-            const opacityDarkMajor = "0.2";
-            const opacityDarkMinor = "0.05";
-            const opacityLightMajor = "0.4";
-            const opacityLightMinor = "0.1";
-            const distanceminor = samplingRate * 0.04;
-            const numGridLines = (getpoints(selectedBits ?? 10) * 4) / distanceminor;
-
-            for (let j = 1; j < numGridLines; j++) {
-                const gridLineX = document.createElement("div");
-                gridLineX.className = "absolute bg-[rgb(128,128,128)]";
-                gridLineX.style.width = "1px";
-                gridLineX.style.height = "100%";
-                gridLineX.style.left = `${((j / numGridLines) * 100).toFixed(3)}%`;
-                gridLineX.style.opacity = j % 5 === 0 ? (theme === "dark" ? opacityDarkMajor : opacityLightMajor) : (theme === "dark" ? opacityDarkMinor : opacityLightMinor);
-                canvasWrapper.appendChild(gridLineX);
-            }
-
-            const horizontalline = 50;
-            for (let j = 1; j < horizontalline; j++) {
-                const gridLineY = document.createElement("div");
-                gridLineY.className = "absolute bg-[rgb(128,128,128)]";
-                gridLineY.style.height = "1px";
-                gridLineY.style.width = "100%";
-                gridLineY.style.top = `${((j / horizontalline) * 100).toFixed(3)}%`;
-                gridLineY.style.opacity = j % 5 === 0 ? (theme === "dark" ? opacityDarkMajor : opacityLightMajor) : (theme === "dark" ? opacityDarkMinor : opacityLightMinor);
-                canvasWrapper.appendChild(gridLineY);
-            }
-            container.appendChild(canvasWrapper);
+            container.appendChild(createGrid(container));
 
             // Create canvasElements for each selected channel
             selectedChannels.forEach((channelNumber) => {
@@ -261,41 +291,40 @@ const Canvas = forwardRef(
                 canvas.id = `canvas${channelNumber}`;
                 canvas.width = container.clientWidth;
                 canvas.height = container.clientHeight / selectedChannels.length;
-                canvas.className = "w-full h-full block rounded-xl";
+                canvas.className = "absolute inset-0 w-full h-full block rounded-xl";
 
                 const badge = document.createElement("div");
-                badge.className = "absolute text-gray-500 text-sm rounded-full p-2 m-2";
+                badge.className = "stream-label absolute";
                 badge.innerText = `CH${channelNumber}`;
 
                 canvasWrapper.appendChild(badge);
                 canvasWrapper.appendChild(canvas);
                 container.appendChild(canvasWrapper);
 
-                newcanvasElements.push(canvas);
                 const wglp = new WebglPlot(canvas);
-                newWglPlots.push(wglp);
                 wglp.gScaleY = Zoom;
-                const line = new WebglLine(getLineColor(channelNumber, theme), dataPointCountRef.current);
+                const line = new WebglLine(getLineColor(channelNumber, theme), points);
+                const marker = new WebglSquare(line.color);
                 wglp.gOffsetY = 0;
                 line.offsetY = 0;
-                line.lineSpaceX(-1, 2 / dataPointCountRef.current);
+                line.lineSpaceX(0, 1);
 
                 wglp.addLine(line);
-                newLines.push(line);
+                wglp.addSurface(marker);
+                newWglPlots.push({ canvas, plot: wglp, line, marker });
             });
 
-            linesRef.current = newLines;
-            setCanvasElements(newcanvasElements);
-            setWglPlots(newWglPlots);
-            setLines(newLines);
+            plots.current = newWglPlots;
         };
 
         const getLineColor = (channelNumber: number, theme: string | undefined): ColorRGBA => {
             // Convert 1-indexed channel number to a 0-indexed index
             const index = channelNumber - 1;
             const colors = theme === "dark" ? darkThemeColors : lightThemeColors;
-            const hex = colors[index % colors.length];
+            return hexToColor(colors[index % colors.length], theme);
+        };
 
+        const hexToColor = (hex: string, theme: string | undefined): ColorRGBA => {
             const r = parseInt(hex.slice(1, 3), 16) / 255;
             const g = parseInt(hex.slice(3, 5), 16) / 255;
             const b = parseInt(hex.slice(5, 7), 16) / 255;
@@ -305,172 +334,114 @@ const Canvas = forwardRef(
         };
 
 
-        const updatePlots = useCallback(
-            (data: number[], Zoom: number) => {
-                // Access the latest selectedChannels via the ref
-                const currentSelectedChannels = selectedChannelsRef.current;
-
-                // Adjust zoom level for each WebglPlot
-                wglPlots.forEach((wglp, index) => {
-                    if (wglp) {
-                        try {
-                            wglp.gScaleY = Zoom; // Adjust zoom value
-                        } catch (error) {
-                            console.warn(
-                                `Error setting gScaleY for WebglPlot instance at index ${index}:`,
-                                error
-                            );
-                        }
-                    } else {
-                        console.warn(`WebglPlot instance at index ${index} is undefined.`);
-                    }
-                });
-                linesRef.current.forEach((line, i) => {
-                    if (!line) {
-                        console.warn(`Line at index ${i} is undefined.`);
-                        return;
-                    }
-
-                    // Map channel number from selectedChannels
-                    const channelNumber = currentSelectedChannels[i];
-                    if (channelNumber == null || channelNumber < 0 || channelNumber >= data.length) {
-                        console.warn(`Invalid channel number: ${channelNumber}. Skipping.`);
-                        return;
-                    }
-
-                    const channelData = data[channelNumber];
-
-                    // Ensure sweepPositions.current[i] is initialized
-                    if (sweepPositions.current[i] === undefined) {
-                        sweepPositions.current[i] = 0;
-                    }
-
-                    // Calculate the current position
-                    const currentPos = sweepPositions.current[i] % line.numPoints;
-
-                    if (Number.isNaN(currentPos)) {
-                        console.warn(`Invalid currentPos at index ${i}. sweepPositions.current[i]:`, sweepPositions.current[i]);
-                        return;
-                    }
-
-                    // Plot the data
-                    try {
-                        line.setY(currentPos, channelData);
-                    } catch (error) {
-                        console.warn(`Error plotting data for line ${i} at position ${currentPos}:`, error);
-                    }
-
-                    // Clear the next point for visual effect
-                    const clearPosition = Math.ceil((currentPos + dataPointCountRef.current / 100) % line.numPoints);
-                    try {
-                        line.setY(clearPosition, NaN);
-                    } catch (error) {
-                        console.warn(`Error clearing data at position ${clearPosition} for line ${i}:`, error);
-                    }
-
-                    // Increment the sweep position
-                    sweepPositions.current[i] = (currentPos + 1) % line.numPoints;
-                });
-            },
-            [linesRef, wglPlots, selectedChannelsRef, dataPointCountRef, sweepPositions]
-        );
-
-        useEffect(() => {
-            createCanvasElements();
-        }, [numChannels, theme, timeBase, selectedChannels]);
-
-
-        const animate = useCallback(() => {
-            if (!pauseRef.current) {
-                // Paused: snapshot 0 is the screen as it was when pausing;
-                // 1+ step back through the buffered complete windows.
-                if (!frozenLinesRef.current) frozenLinesRef.current = captureLines(linesRef.current);
-                if (currentSnapshot === 0) {
-                    restoreLines(linesRef.current, frozenLinesRef.current);
-                    wglPlots.forEach((wglp) => {
-                        wglp.gScaleY = Zoom;
-                        wglp.update();
-                    });
-                } else {
-                    updatePlotSnapshot(currentSnapshot - 1);
-                }
-            } else {
-                // Resumed: put the paused screen back so the sweep continues
-                // from where it stopped.
-                if (frozenLinesRef.current) {
-                    restoreLines(linesRef.current, frozenLinesRef.current);
-                    frozenLinesRef.current = null;
-                }
-                wglPlots.forEach((wglp) => wglp.update());
-                requestAnimationFrame(animate); // Continue the animation loop
+        const drawPlots = useEffectEvent(() => {
+            const clock = timeline.current;
+            const span = timeBase * 1000;
+            const completed = clock ? Math.floor(clock.cursor / span) : 0;
+            if (clock) {
+                const flags = snapShotRef.current;
+                for (let i = 0; i < flags.length; i++) flags[i] = i < Math.min(completed, 5);
             }
-        }, [currentSnapshot, dataPointCountRef.current, pauseRef.current, wglPlots, Zoom]);
-
-
-        const updatePlotSnapshot = (currentSnapshot: number) => {
-            const currentSelectedChannels = selectedChannelsRef.current;
-
-            currentSelectedChannels.forEach((channelNumber, i) => {
-                const wglp = wglPlots[i];
-                if (wglp) {
-                    try {
-                        wglp.gScaleY = Zoom;
-                    } catch (error) {
-                        console.warn(`Error setting gScaleY for WebglPlot instance at index ${i}:`, error);
-                    }
+            const snapshot = !pauseRef.current && snapShotRef.current[currentSnapshot - 1] ? currentSnapshot : 0;
+            const view = clock?.view(span, snapshot);
+            if (view) accelLinesRef.current.forEach((line, i) => {
+                paintTrack(line, view.motion, view.oldMotion, view.from, span, i + 1, 16384 * ACCEL_DISPLAY_RANGE_G);
+            });
+            plots.current.forEach(({ canvas, plot, line, marker }, i) => {
+                const cursor = view ? paintTrack(line, view.signal, view.oldSignal, view.from, span, selectedChannels[i]) : sweep.current?.head;
+                const head = snapshot ? undefined : cursor;
+                plot.gScaleY = Zoom;
+                const y = head === undefined ? NaN : line.getY(head);
+                marker.visible = Number.isFinite(y) && canvas.width > 0 && canvas.height > 0 && Zoom !== 0;
+                if (head !== undefined && marker.visible) {
+                    // A lone sample can't form a line segment at startup or after a gap.
+                    const x = line.getX(head) * line.scaleX + line.offsetX;
+                    const dx = 4 / canvas.width;
+                    const dy = 4 / (canvas.height * Math.abs(Zoom));
+                    marker.setSquare(x - dx, y - dy, x + dx, y + dy);
                 }
+                plot.update();
+            });
+            accelPlot.current?.plot.update();
+        });
 
-                if (array3DRef.current &&
-                    dataIndicesRef.current &&
-                    dataIndicesRef.current[currentSnapshot] !== undefined &&
-                    array3DRef.current[dataIndicesRef.current[currentSnapshot]] &&
-                    array3DRef.current[dataIndicesRef.current[currentSnapshot]][i] &&
-                    array3DRef.current[dataIndicesRef.current[currentSnapshot]][i].length > 0) {
+        const redraw = useEffectEvent((rebuild: boolean) => {
+            if (rebuild) {
+                createCanvasElements();
+                createAccelCanvas();
+            }
+            if (!timeline.current) repaint();
+            drawPlots();
+        });
 
-                    const channelData = array3DRef.current[dataIndicesRef.current[currentSnapshot]][i];
-
-                    const line = linesRef.current[i];
-                    if (line) {
-                        // Write the buffered snapshot directly instead of shiftAdd:
-                        // shiftAdd only overwrites `channelData.length` points and shifts
-                        // the rest, so a short/partial buffer would leave stale, previously
-                        // displayed data mixed in. Writing every point (NaN for any the
-                        // buffer hasn't filled yet) guarantees the paused view always shows
-                        // exactly the selected snapshot, not a blend with older frames.
-                        for (let p = 0; p < line.numPoints; p++) {
-                            line.setY(p, p < channelData.length ? channelData[p] : NaN);
-                        }
-                    } else {
-                        console.warn(`Line at index ${i} is undefined or null.`);
-                    }
+        useLayoutEffect(() => {
+            redraw(true);
+            const canvases: PlotCanvas[] = [...plots.current];
+            if (accelPlot.current) canvases.push(accelPlot.current);
+            const observer = new ResizeObserver(() => {
+                let resized = false;
+                for (const { canvas, plot } of canvases) {
+                    const { clientWidth: width, clientHeight: height } = canvas;
+                    if (!width || !height || (canvas.width === width && canvas.height === height)) continue;
+                    canvas.width = width;
+                    canvas.height = height;
+                    plot.viewport(0, 0, width, height);
+                    resized = true;
+                }
+                if (resized) {
+                    resizeMotionGrid();
+                    drawPlots();
                 }
             });
+            canvases.forEach(({ canvas }) => observer.observe(canvas));
+            return () => observer.disconnect();
+        }, [theme, timeBase, channelKey, accelEnabled, paired, bandMotionRate]);
 
-            wglPlots.forEach((wglp) => wglp.update());
-        };
+        useLayoutEffect(() => {
+            redraw(false);
+        }, [points, ratePending, currentSnapshot, isDisplay, Zoom, pauseRef, snapShotRef]);
 
-        useEffect(() => {
-            requestAnimationFrame(animate);
-
-        }, [animate]);
-
-        useEffect(() => {
-            const handleResize = () => {
-                createCanvasElements();
-
+        useLayoutEffect(() => {
+            if (!pauseRef.current) {
+                if (timeline.current) {
+                    timeline.current.pause();
+                    drawPlots();
+                    return;
+                }
+                sweep.current?.interrupt();
+                accelClock.current = new AccelClock(bandMotionRate);
+                return;
+            }
+            const animate = (time: number) => {
+                if (timeline.current) timeline.current.advance(time);
+                else advanceFrame?.(time);
+                drawPlots();
+                frame = requestAnimationFrame(animate);
             };
-            window.addEventListener("resize", handleResize);
-            return () => {
-                window.removeEventListener("resize", handleResize);
-            };
-        }, [createCanvasElements]);
+            let frame = requestAnimationFrame(animate);
+            return () => cancelAnimationFrame(frame);
+        }, [isDisplay, pauseRef, advanceFrame, bandMotionRate]);
 
-
+        const accelPalette = accelThemeColors[theme === "dark" ? "dark" : "light"];
         return (
-            <main className=" flex flex-col flex-[1_1_0%] min-h-80 bg-highlight  rounded-2xl m-4 relative"
-                ref={canvasContainerRef}
-            >
-            </main>
+            <>
+                <main className="stream-panel flex flex-col flex-[1_1_0%] min-h-64 relative"
+                    ref={canvasContainerRef}
+                >
+                </main>
+                {accelEnabled && (
+                    <div className="stream-panel flex-none h-[16vh] min-h-24 relative">
+                        <div className="stream-label absolute z-10 flex items-center gap-2">
+                            <span>ACCEL</span>
+                            {["X", "Y", "Z"].map((axis, i) => (
+                                <span key={axis} style={{ color: accelPalette[i] }}>{axis}</span>
+                            ))}
+                            <span className="text-xs">±{ACCEL_DISPLAY_RANGE_G} g</span>
+                        </div>
+                        <div ref={accelContainerRef} className="absolute inset-0" />
+                    </div>
+                )}
+            </>
         );
     }
 );

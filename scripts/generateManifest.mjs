@@ -1,10 +1,12 @@
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
-import dotenv from "dotenv";
 
-// Load environment variables
-dotenv.config();
+// Local builds may use .env; CI supplies the repository owner directly.
+if (fs.existsSync('.env')) {
+  if (typeof process.loadEnvFile === 'function') process.loadEnvFile();
+  else (await import('@next/env')).default.loadEnvConfig(process.cwd());
+}
 
 // Get `__dirname` equivalent in ES module
 const __filename = fileURLToPath(import.meta.url);
@@ -34,5 +36,3 @@ const manifest = {
 // Generate `manifest.json` in the `public/` directory
 const outputPath = path.join(__dirname, "../public/manifest.json");
 fs.writeFileSync(outputPath, JSON.stringify(manifest, null, 2));
-
-
