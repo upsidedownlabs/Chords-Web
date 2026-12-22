@@ -1244,7 +1244,7 @@ const Connection: React.FC<ConnectionProps> = ({
             setIsfftLoading(true);
             const nav = navigator as any;
             if (!nav.bluetooth?.requestDevice) {
-                toast.error("Web Bluetooth is unavailable. Open this page over HTTPS, check your browser’s Bluetooth settings, or use USB serial.", { position: 'top-center' });
+                toast.error("Web Bluetooth is unavailable. Open this page over HTTPS, check your browser’s Bluetooth settings, or use USB serial.");
                 return;
             }
 
@@ -1521,8 +1521,7 @@ const Connection: React.FC<ConnectionProps> = ({
                 const blocked = ['SecurityError', 'NotAllowedError', 'NotSupportedError'].includes(name);
                 toast.error(blocked
                     ? 'Bluetooth access is blocked or unavailable. Check Bluetooth permissions in your browser and system settings, or use USB serial.'
-                    : 'Could not open the Bluetooth device list. Check that Bluetooth is on and try again.',
-                    { position: 'top-center' });
+                    : 'Could not open the Bluetooth device list. Check that Bluetooth is on and try again.');
                 return;
             }
             if (bleRef.current === stream) {
@@ -1602,7 +1601,6 @@ const Connection: React.FC<ConnectionProps> = ({
             await bleClosing;
             if (!mountedRef.current) return;
             toast.message("Disconnected from device", {
-                position: 'top-center',
                 action: {
                     label: "Reconnect",
                     onClick: () => connectBLE(),
@@ -2057,7 +2055,7 @@ const Connection: React.FC<ConnectionProps> = ({
     ].filter(Boolean).join(' ');
     useEffect(() => {
         if (!warning) return;
-        const id = toast.warning(warning, { id: 'stream-warning', position: 'top-center' });
+        const id = toast.warning(warning, { id: 'stream-warning' });
         return () => { toast.dismiss(id); };
     }, [warning]);
 
@@ -2231,7 +2229,7 @@ const Connection: React.FC<ConnectionProps> = ({
                 {!isDeviceConnected && (
                     <Button
                         aria-label="Serial Wizard"
-                        className="flex items-center gap-1 py-2 px-4 rounded-none font-semibold"
+                        className="flex items-center gap-1 h-9 px-3 rounded-lg text-sm font-medium"
                         onClick={() => {
                             localStorage.setItem("autoConnectSerial", "true"); // Auto-connect flag
                             router.push("/serial-plotter");

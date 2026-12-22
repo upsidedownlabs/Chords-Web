@@ -81,6 +81,14 @@ export class BleNotifications {
     async subscribe(char: Characteristic, handler: EventListener) {
         if (this.closed) throw new Error('BLE connection closed');
         this.listeners.set(char, handler);
+        // Clear a notification session left over from a link that dropped
+        // (e.g. the device was switched off). The browser refuses
+        // stopNotifications() once the link is down, so it keeps that session,
+        // and startNotifications() alone would not re-enable notifications on
+        // the restarted device: the new connection would get no data.
+        // Nothing to clear is fine, so a failure here is ignored.
+        await this.wait(char.stopNotifications(), 2000).catch(() => {});
+        if (this.closed) throw new Error('BLE connection closed');
         await this.wait(char.startNotifications());
         if (this.closed) throw new Error('BLE connection closed');
         char.addEventListener(change, handler);

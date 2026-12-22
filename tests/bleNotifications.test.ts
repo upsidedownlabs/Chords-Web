@@ -32,7 +32,8 @@ test('only a missing characteristic permits a connection without IMU', async () 
     imu.startNotifications = async () => { throw missing; };
     await assert.rejects(stream.subscribeIMU(async () => imu, handler), /missing/);
     await stream.close();
-    assert.equal(imu.stops, 1);
+    // One stop before subscribing (clears a leftover session), one at teardown.
+    assert.equal(imu.stops, 2);
 });
 
 test('an in-flight subscription cannot attach after teardown', async () => {
@@ -65,7 +66,8 @@ for (const dropped of [false, true]) {
         data.notify();
         assert.equal(calls, 2);
         assert.equal(server.connected, false);
-        assert.equal(data.stops, dropped ? 0 : 1);
+        // One stop before subscribing, plus one at teardown unless the link dropped.
+        assert.equal(data.stops, dropped ? 1 : 2);
     });
 }
 
