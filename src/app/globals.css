@@ -33,7 +33,12 @@
     --destructive-foreground: 210 40% 98%;
 
     --border: 214.3 31.8% 91.4%;
-    --input: 214.3 31.8% 80%; /* Darkened from 91.4% to 80% */
+    /* Controls (buttons, inputs): the border is at least 3:1 against
+       --background, --highlight and --gray-light (WCAG 1.4.11). */
+    --control: 0 0% 100%; /* white, so buttons lift off the grey bar */
+    --control-hover: 214 32% 93%;
+    --control-border: 215 20% 54%; /* 3.34:1 on the grey bar, 3.73:1 on white */
+    --input: var(--control-border);
     --ring: 222.2 84% 4.9%;
 
     --radius: 0.5rem;
@@ -68,7 +73,10 @@
     --destructive-foreground: 210 40% 98%;
 
     --border: 217.2 32.6% 17.5%;
-    --input: 217.2 32.6% 25%; /* Darkened from 17.5% to 25% */
+    --control: 217 33% 14%;
+    --control-hover: 217 33% 19%;
+    --control-border: 215 20% 46%; /* 3.93:1 on the bar, 4.03:1 on the background, 3.27:1 on the fill */
+    --input: var(--control-border);
     --ring: 212.7 26.8% 83.9%;
   }
 
@@ -218,14 +226,44 @@
   padding-inline: 10px;
   font-size: 13px;
   font-weight: 500;
-  background-color: hsl(var(--muted));
+  background-color: hsl(var(--control));
+  box-shadow: inset 0 0 0 1px hsl(var(--control-border));
   color: hsl(var(--foreground));
 }
 [data-stream-tools] > button:not(.rounded-none) { border-radius: 7px; }
-.stream-playback button { border-radius: 0; }
+.stream-playback button { border-radius: 0; box-shadow: none; height: 34px; }
+/* One 3:1 border around the group, single dividers between its buttons. */
+.stream-playback {
+  border-radius: 7px; /* same as the single buttons */
+  background-color: hsl(var(--control)); /* disabled buttons fade to this, not the bar */
+  box-shadow: inset 0 0 0 1px hsl(var(--control-border));
+  padding: 1px;
+}
+/* Fit the end buttons inside the group's rounded border, or their square
+   corners paint over it. */
+.stream-playback button:first-child { border-radius: 6px 0 0 6px; }
+.stream-playback button:last-child { border-radius: 0 6px 6px 0; }
+.stream-playback button + button { box-shadow: inset 1px 0 0 hsl(var(--control-border)); }
 [data-stream-tools] > button:is(:hover, [data-state='open']),
-.stream-playback button:hover { background-color: hsl(var(--border)); }
+.stream-playback button:hover { background-color: hsl(var(--control-hover)); }
 [data-stream-tools] > button:has(.lucide-circle-stop) {
   background-color: hsl(var(--destructive));
+  box-shadow: none;
   color: white;
+}
+
+/* Thin scrollbar for compact menus such as the Filter popover. Chromium
+   ignores ::-webkit-scrollbar once scrollbar-width is set, so the standard
+   properties are only for browsers without it (Firefox). */
+.thin-scrollbar::-webkit-scrollbar { width: 4px; height: 4px; }
+.thin-scrollbar::-webkit-scrollbar-track { background: transparent; }
+.thin-scrollbar::-webkit-scrollbar-thumb {
+  background-color: hsl(var(--control-border));
+  border-radius: 9999px;
+}
+@supports not selector(::-webkit-scrollbar) {
+  .thin-scrollbar {
+    scrollbar-width: thin;
+    scrollbar-color: hsl(var(--control-border)) transparent;
+  }
 }

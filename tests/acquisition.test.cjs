@@ -16,7 +16,7 @@ function mount(storage = new Map(), connected = false, onError = assert.fail) {
     const noop = () => {};
     let state = 0;
     const hooks = { useState: v => [state++ === 0 ? connected : v, noop], useRef: current => ({ current }), useEffect: noop,
-        useCallback: fn => fn, useReducer: () => [0, noop] };
+        useCallback: fn => fn, useReducer: () => [0, noop], useDeferredValue: value => value, memo: component => component };
     const mocks = { ...hooks, default: hooks, useTheme: () => ({}), useRouter: noop, jsx: noop, jsxs: noop,
         toast: { message: noop, error: onError, success: noop } };
     const modules = {};

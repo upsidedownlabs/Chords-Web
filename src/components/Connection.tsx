@@ -4,6 +4,10 @@ import React, { useState, useRef, useCallback, useEffect } from "react";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { EXGFilter, Notch, HighPassFilter, isFilterAvailable } from './filters';
+import { SosFilter, describe, designProblem, designSOS, type FilterSpec, type Section } from '@/lib/butterworth';
+import { loadCustomSpec, onCustomSpecChange, saveCustomSpec } from '@/lib/customFilterStore';
+import CustomFilterForm from './CustomFilterForm';
+import Link from "next/link";
 import { INFO_UUID, readBandInfo, SESSION_UUID, sessionCharacteristic, BandSession, type BandTime, Delivery } from './bandInfo';
 import { BleNotifications, type StreamService } from './bleNotifications';
 import { legacyLiteProfile, cachedBleRate, createSignalMonitor, rememberBleRate } from './bleRate';
@@ -54,11 +58,13 @@ import {
     TooltipProvider,
     TooltipTrigger,
 } from "./ui/tooltip";
+import { Tip } from "./ui/tip";
 import { BitSelection } from "./DataPass";
 import {
     Popover,
     PopoverContent,
     PopoverTrigger,
+    PopoverAnchor,
 } from "../components/ui/popover";
 
 interface ConnectionProps {
@@ -115,6 +121,15 @@ const MAX_RECORDING_MS = 24 * 60 * 60 * 1000; // recordings stop after 24 h at t
 // Web Bluetooth can reuse the same GATT server even across component remounts.
 let bleConnecting = false;
 let bleClosing: Promise<void> | null = null;
+
+// Re-renders only when `version` changes. The filter handlers in `render` only
+// touch refs and dispatchers, so an older copy of them stays correct.
+const FilterRows = React.memo(
+    function FilterRows({ render }: { version: string; render: () => React.ReactNode }) {
+        return <>{render()}</>;
+    },
+    (previous, next) => previous.version === next.version,
+);
 
 const Connection: React.FC<ConnectionProps> = ({
     onPauseChange,
@@ -1148,13 +1163,13 @@ const Connection: React.FC<ConnectionProps> = ({
             // Match the 12-bit EXG bypass scale before DSP has a measured rate.
             // Keep pre-filter device ADC counts independent of display scaling.
             channelData.push(!samplingrateref.current ? sample / 2048 :
-                notchFiltersRef.current[channel].process(
+                applyCustomFilter(channel, notchFiltersRef.current[channel].process(
                     EXGFiltersRef.current[channel].process(
                         onehighRef.current[channel].process(sample, appliedHPFiltersRef.current[channel] || 0),
                         appliedEXGFiltersRef.current[channel] || 0
                     ),
                     appliedFiltersRef.current[channel] || 0
-                )
+                ))
             );
         }
 
@@ -1637,6 +1652,56 @@ const Connection: React.FC<ConnectionProps> = ({
     const appliedHPFiltersRef = React.useRef<{ [key: number]: number }>({});
     const [, forceHPFUpdate] = React.useReducer((x) => x + 1, 0);
 
+    // Custom Butterworth filter: one design (shared with the filter generator
+    // page), switched on per channel, run after the built-in filters.
+    const [customSpec, setCustomSpecState] = useState<FilterSpec>(loadCustomSpec);
+    const [customRevision, setCustomRevision] = useState(0); // remounts the form after an edit in another tab
+    const customSpecRef = useRef(customSpec);
+    // Channels with the custom filter on: state for the menu, mirrored in a ref for the sample loop.
+    const [customChannels, setCustomChannelsState] = useState<ReadonlySet<number>>(() => new Set());
+    const appliedCustomRef = useRef<ReadonlySet<number>>(customChannels);
+    const setCustomChannels = (next: ReadonlySet<number>) => {
+        appliedCustomRef.current = next;
+        setCustomChannelsState(next);
+    };
+    // Sections for (spec, rate), with one filter per channel built on first use.
+    const customBankRef = useRef<{ spec: FilterSpec | null; rate: number; sos: Section[] | null; filters: SosFilter[] }>(
+        { spec: null, rate: 0, sos: null, filters: [] });
+
+    const setCustomSpec = (spec: FilterSpec) => {
+        customSpecRef.current = spec;
+        setCustomSpecState(spec);
+        saveCustomSpec(spec);
+    };
+    useEffect(() => onCustomSpecChange((spec) => {
+        customSpecRef.current = spec;
+        setCustomSpecState(spec);
+        setCustomRevision((n) => n + 1);
+    }), []);
+
+    const applyCustomFilter = (channel: number, value: number): number => {
+        if (!appliedCustomRef.current.has(channel)) return value;
+        const bank = customBankRef.current;
+        const rate = samplingrateref.current;
+        if (bank.spec !== customSpecRef.current || bank.rate !== rate) {
+            // New design or rate: rebuild, so no state from old coefficients carries over.
+            customBankRef.current = { spec: customSpecRef.current, rate, sos: designSOS(customSpecRef.current, rate), filters: [] };
+        }
+        const { sos, filters } = customBankRef.current;
+        if (!sos) return value; // bypassed: design invalid at this rate
+        return (filters[channel] ??= new SosFilter(sos)).process(value);
+    };
+
+    const setCustomFilter = (channels: number[], on: boolean) => {
+        const next = new Set(appliedCustomRef.current);
+        channels.forEach((channel) => {
+            if (on) next.add(channel);
+            else next.delete(channel);
+            delete customBankRef.current.filters[channel]; // start from rest when switched back on
+        });
+        setCustomChannels(next);
+    };
+
     const removeEXGFilter = (channelIndex: number) => {
         delete appliedEXGFiltersRef.current[channelIndex]; // Remove the filter for the channel
         forceEXGUpdate(); // Trigger re-render
@@ -1668,6 +1733,8 @@ const Connection: React.FC<ConnectionProps> = ({
     };
     // Set defaults before the first sample, not when rate detection rebuilds the filters.
     function resetSessionFilters(channelCount: number, band: boolean) {
+        setCustomChannels(new Set());
+        customBankRef.current.filters = [];
         appliedFiltersRef.current = {};
         appliedEXGFiltersRef.current = {};
         appliedHPFiltersRef.current = {};
@@ -1787,7 +1854,7 @@ const Connection: React.FC<ConnectionProps> = ({
                         }
                         const high = filter.high.process(value, appliedHPFiltersRef.current[channel] || 0);
                         const exg = filter.exg.process(high, appliedEXGFiltersRef.current[channel]);
-                        row.push(filter.notch.process(exg, appliedFiltersRef.current[channel]));
+                        row.push(applyCustomFilter(channel, filter.notch.process(exg, appliedFiltersRef.current[channel])));
                     }
                     deliverSignal(row);
                     if (previous !== null && counter !== (previous + 1) % 256) {
@@ -1933,6 +2000,8 @@ const Connection: React.FC<ConnectionProps> = ({
         appliedFiltersRef.current = {};
         appliedEXGFiltersRef.current = {};
         appliedHPFiltersRef.current = {};
+        setCustomChannels(new Set());
+        customBankRef.current.filters = [];
         forceUpdate();
         forceEXGUpdate();
 
@@ -1978,7 +2047,7 @@ const Connection: React.FC<ConnectionProps> = ({
                 <div className="relative w-[28rem] flex items-center rounded-lg py-2 border border-gray-300 dark:border-gray-600 mb-4">
                     {/* Button for setting Zoom to 1 */}
                     <button
-                        className="text-gray-700 dark:text-gray-400 mx-1 px-2 py-1 border rounded hover:bg-gray-200 dark:hover:bg-gray-700"
+                        className="text-gray-700 dark:text-gray-400 mx-2 min-w-9 px-2 py-1 text-center border rounded hover:bg-gray-200 dark:hover:bg-gray-700"
                         onClick={() => SetZoom(1)}
                     >
                         1
@@ -1998,7 +2067,7 @@ const Connection: React.FC<ConnectionProps> = ({
 
                     {/* Button for setting Zoom to 10 */}
                     <button
-                        className="text-gray-700 dark:text-gray-400 mx-2 px-2 py-1 border rounded hover:bg-gray-200 dark:hover:bg-gray-700"
+                        className="text-gray-700 dark:text-gray-400 mx-2 min-w-9 px-2 py-1 text-center border rounded hover:bg-gray-200 dark:hover:bg-gray-700"
                         onClick={() => SetZoom(10)}
                     >
                         10
@@ -2015,7 +2084,7 @@ const Connection: React.FC<ConnectionProps> = ({
                     <div className="relative w-[28rem] flex items-center rounded-lg py-2 border border-gray-300 dark:border-gray-600">
                         {/* Buttons & Slider */}
                         <button
-                            className="text-gray-700 dark:text-gray-400 mx-1 px-2 py-1 border rounded hover:bg-gray-200 dark:hover:bg-gray-700"
+                            className="text-gray-700 dark:text-gray-400 mx-2 min-w-9 px-2 py-1 text-center border rounded hover:bg-gray-200 dark:hover:bg-gray-700"
                             onClick={() => setTimeBase(1)}
                         >
                             1
@@ -2032,7 +2101,7 @@ const Connection: React.FC<ConnectionProps> = ({
                             className="flex-1 h-[0.15rem] rounded-full appearance-none bg-gray-200 focus:outline-none focus:ring-0 slider-input"
                         />
                         <button
-                            className="text-gray-700 dark:text-gray-400 mx-2 px-2 py-1 border rounded hover:bg-gray-200 dark:hover:bg-gray-700"
+                            className="text-gray-700 dark:text-gray-400 mx-2 min-w-9 px-2 py-1 text-center border rounded hover:bg-gray-200 dark:hover:bg-gray-700"
                             onClick={() => setTimeBase(10)}
                         >
                             10
@@ -2043,10 +2112,67 @@ const Connection: React.FC<ConnectionProps> = ({
         </>
     );
 
+    const customProblem = currentSamplingRate > 0 ? designProblem(customSpec, currentSamplingRate) : null;
+    const customGroup = (channels: number[], label: string) => (
+        <div className="flex border border-input rounded-xl items-center mx-0 px-0">
+            <Button
+                variant="outline"
+                size="sm"
+                aria-label={`${label}: custom filter off`}
+                aria-pressed={channels.every((channel) => !customChannels.has(channel))}
+                onClick={() => setCustomFilter(channels, false)}
+                className="rounded-xl rounded-r-none border-0 aria-pressed:bg-red-700 aria-pressed:text-white"
+            >
+                <CircleOff size={17} />
+            </Button>
+            <Button
+                variant="outline"
+                size="sm"
+                title={customProblem ?? `Custom: ${describe(customSpec)}`}
+                aria-label={`${label}: custom filter (${describe(customSpec)})`}
+                aria-pressed={channels.length > 0 && channels.every((channel) => customChannels.has(channel))}
+                disabled={customProblem !== null}
+                onClick={() => setCustomFilter(channels, true)}
+                className="rounded-xl rounded-l-none border-0 whitespace-nowrap aria-pressed:bg-green-700 aria-pressed:text-white"
+            >
+                Custom
+            </Button>
+        </div>
+    );
+    const customDesigner = (
+        <details className="group rounded-lg border border-input text-sm">
+            <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-3 py-2 select-none">
+                <span className="font-semibold">Custom filter</span>
+                <span className="truncate text-xs text-muted-foreground">{describe(customSpec)}</span>
+                <ChevronUp size={15} className="shrink-0 rotate-180 opacity-70 transition-transform group-open:rotate-0" />
+            </summary>
+            <div className="space-y-2 border-t px-3 py-3">
+                <CustomFilterForm key={customRevision} spec={customSpec} onChange={setCustomSpec} compact />
+                {customProblem
+                    ? <p role="alert" className="text-xs text-destructive">{customProblem}</p>
+                    : <p className="text-xs text-muted-foreground">Switch it on with <strong>Custom</strong> below. It runs after the other filters, at {currentSamplingRate} Hz.</p>}
+                <Link href="/filter-generator" target="_blank" className="inline-block text-xs text-primary underline underline-offset-2">
+                    Get Arduino code for this filter
+                </Link>
+            </div>
+        </details>
+    );
+
+    // The per-channel rows are about 12 buttons a channel, far more than any
+    // other popover. Mount them in a deferred (time-sliced) render after the
+    // popover opens, and skip them on unrelated renders, so opening or closing
+    // it doesn't hold up incoming samples.
+    const filterRowsShown = React.useDeferredValue(isFilterPopoverOpen);
+    const filterRowsKey = JSON.stringify([
+        appliedEXGFiltersRef.current, appliedFiltersRef.current, appliedHPFiltersRef.current,
+        channelNames, muscleFilterOnly, [...customChannels], customProblem, describe(customSpec),
+    ]);
+
     const bypassed = isDeviceConnected && !ratePending && (
         Object.values(appliedEXGFiltersRef.current).some(mode => !isFilterAvailable('exg', mode, currentSamplingRate)) ||
         Object.values(appliedFiltersRef.current).some(mode => !isFilterAvailable('notch', mode, currentSamplingRate)) ||
-        Object.values(appliedHPFiltersRef.current).some(mode => !isFilterAvailable('highpass', mode, currentSamplingRate))
+        Object.values(appliedHPFiltersRef.current).some(mode => !isFilterAvailable('highpass', mode, currentSamplingRate)) ||
+        (customChannels.size > 0 && designProblem(customSpec, currentSamplingRate) !== null)
     );
 
     const warning = !isDeviceConnected ? interruption : [
@@ -2061,19 +2187,22 @@ const Connection: React.FC<ConnectionProps> = ({
 
     return (
         <div data-stream-dock className="flex-none min-w-0">
-            <div className="flex flex-wrap items-center justify-center gap-2">
+            <div className="flex flex-wrap items-center justify-center gap-2 lg:grid lg:grid-cols-[1fr_auto_1fr]">
                 {recordingActive && (
-                    <div className="flex flex-wrap justify-center items-center gap-2 min-w-0">
+                    // The end-time menu is anchored to the whole group, so it opens from its left edge.
+                    <Popover
+                        open={isEndTimePopoverOpen}
+                        onOpenChange={setIsEndTimePopoverOpen}
+                    >
+                    <PopoverAnchor asChild>
+                    <div className="flex flex-wrap justify-center items-center gap-2 min-w-0 lg:justify-start lg:justify-self-start">
                         <span role="timer" aria-label="Recording duration"
                             title={recordingMode === 'raw' ? 'Recording unfiltered signal' : undefined} className="flex items-center gap-2 text-sm font-medium tabular-nums px-1">
                             <span className="h-2 w-2 rounded-full bg-red-500" />
                             {formatTime(recordingElapsedTime)}
                         </span>
                         <div>
-                            <Popover
-                                open={isEndTimePopoverOpen}
-                                onOpenChange={setIsEndTimePopoverOpen}
-                            >
+                                <Tip label="Set recording end time">
                                 <PopoverTrigger asChild>
                                     <Button
                                         aria-label="Set recording end time"
@@ -2089,7 +2218,8 @@ const Connection: React.FC<ConnectionProps> = ({
                                         )}
                                     </Button>
                                 </PopoverTrigger>
-                                <PopoverContent className="w-64 p-4 mx-4">
+                                </Tip>
+                                <PopoverContent align="start" className="w-64 p-4">
                                     <div className="flex flex-col space-y-4">
                                         <div className="text-sm font-medium">
                                             Set End Time (minutes)
@@ -2130,7 +2260,6 @@ const Connection: React.FC<ConnectionProps> = ({
                                         </div>
                                     </div>
                                 </PopoverContent>
-                            </Popover>
                         </div>
                         <TooltipProvider>
                             <Tooltip>
@@ -2155,8 +2284,10 @@ const Connection: React.FC<ConnectionProps> = ({
                             </Tooltip>
                         </TooltipProvider>
                     </div>
+                    </PopoverAnchor>
+                    </Popover>
                 )}
-            <div data-stream-tools className="flex flex-wrap gap-2 items-center justify-center min-w-0">
+            <div data-stream-tools className="flex flex-wrap gap-2 items-center justify-center min-w-0 lg:col-start-2">
                 {/* Connection controls */}
                 {isDeviceConnected || isLoading || isfftLoading ? (
                     <TooltipProvider>
@@ -2227,6 +2358,7 @@ const Connection: React.FC<ConnectionProps> = ({
                 )}
 
                 {!isDeviceConnected && (
+                    <Tip label="Open the Serial Wizard for any serial device">
                     <Button
                         aria-label="Serial Wizard"
                         className="flex items-center gap-1 h-9 px-3 rounded-lg text-sm font-medium"
@@ -2238,6 +2370,7 @@ const Connection: React.FC<ConnectionProps> = ({
                         <span className="hidden min-[1230px]:inline">Serial Wizard</span>
                         <Wand2 size={17} className="min-[1230px]:hidden" />
                     </Button>
+                    </Tip>
                 )}
 
                 {/* App switcher: open any application on the already-connected device */}
@@ -2246,6 +2379,7 @@ const Connection: React.FC<ConnectionProps> = ({
                     const CurrentIcon = current.icon;
                     return (
                         <Popover open={isViewMenuOpen} onOpenChange={setIsViewMenuOpen}>
+                            <Tip label="Switch visualizer">
                             <PopoverTrigger asChild>
                                 <Button
                                     aria-label={`Switch view: ${current.label}`}
@@ -2257,6 +2391,7 @@ const Connection: React.FC<ConnectionProps> = ({
                                     <ChevronUp size={15} className="opacity-70" />
                                 </Button>
                             </PopoverTrigger>
+                            </Tip>
                             <PopoverContent className="w-72 p-1.5 mb-2">
                                 <div className="flex flex-col gap-0.5">
                                     {VIEWS.filter((view) => !isBand || (view.id !== 'fft' && view.id !== 'ecg')).map((view) => {
@@ -2289,7 +2424,7 @@ const Connection: React.FC<ConnectionProps> = ({
                 })()}
                 {/* Display (Play/Pause) button with tooltip */}
                 {isDeviceConnected && (
-                    <div className="stream-playback flex items-center gap-px rounded-lg overflow-hidden bg-border">
+                    <div className="stream-playback flex items-center rounded-lg overflow-hidden">
                         <TooltipProvider>
                             <Tooltip>
                                 <TooltipTrigger asChild>
@@ -2385,6 +2520,7 @@ const Connection: React.FC<ConnectionProps> = ({
                         open={isFilterPopoverOpen}
                         onOpenChange={setIsFilterPopoverOpen}
                     >
+                        <Tip label="Filters">
                         <PopoverTrigger asChild>
                             <Button
                                 aria-label="Filter" className="flex items-center gap-1 justify-center px-3 py-2 select-none min-w-10 whitespace-nowrap rounded-lg"
@@ -2394,9 +2530,11 @@ const Connection: React.FC<ConnectionProps> = ({
                                 <span className="hidden min-[1230px]:inline">Filter</span>
                             </Button>
                         </PopoverTrigger>
+                        </Tip>
                         <PopoverContent className="w-50 p-4 mx-4 mb-2">
-                            <div className="flex flex-col max-h-80 overflow-y-auto">
-                                <div className="flex items-center pb-2 ">
+                            <div className="thin-scrollbar flex flex-col gap-3 pr-2 max-h-80 overflow-y-auto">
+                                {customDesigner}
+                                <div className="flex items-center pb-3 border-b border-border">
                                     {/* Filter Name */}
                                     <div className="text-sm font-semibold w-12"><ReplaceAll size={20} /></div>
                                     {/* Buttons */}
@@ -2529,9 +2667,11 @@ const Connection: React.FC<ConnectionProps> = ({
                                                 HPF
                                             </Button>
                                         </div>
+                                        {customGroup(channelNames.map((_, i) => i), "All channels")}
                                     </div>
                                 </div>
-                                <div className="flex flex-col space-y-2">
+                                {filterRowsShown && <FilterRows version={filterRowsKey} render={() => (
+                                <div className="flex flex-col space-y-2.5">
                                     {channelNames.map((filterName, index) => (
                                         <div key={filterName} className="flex items-center">
                                             {/* Filter Name */}
@@ -2667,10 +2807,12 @@ const Connection: React.FC<ConnectionProps> = ({
                                                         HPF
                                                     </Button>
                                                 </div>
+                                                {customGroup([index], `Channel ${index + 1}`)}
                                             </div>
                                         </div>
                                     ))}
                                 </div>
+                                )} />}
                             </div>
                         </PopoverContent>
                     </Popover>
@@ -2678,6 +2820,7 @@ const Connection: React.FC<ConnectionProps> = ({
 
                 {FFTDeviceConnected && (
                     <Popover open={isFilterPopoverOpen} onOpenChange={setIsFilterPopoverOpen}>
+                        <Tip label="Filters">
                         <PopoverTrigger asChild>
                             <Button
                                 aria-label="Filter" className="flex items-center gap-1 justify-center px-3 py-2 select-none min-w-10 whitespace-nowrap rounded-lg"
@@ -2687,9 +2830,11 @@ const Connection: React.FC<ConnectionProps> = ({
                                 <span className="hidden min-[1230px]:inline">Filter</span>
                             </Button>
                         </PopoverTrigger>
+                        </Tip>
                         <PopoverContent className="w-50 p-4 mx-4 mb-2">
-                            <div className="flex flex-col max-h-80 overflow-y-auto">
-                                <div className="flex items-center pb-2 ">
+                            <div className="thin-scrollbar flex flex-col gap-3 pr-2 max-h-80 overflow-y-auto">
+                                {customDesigner}
+                                <div className="flex items-center pb-3 border-b border-border">
                                     {/* Filter Name */}
                                     <div className="text-sm font-semibold w-12"><ReplaceAll size={20} /></div>
                                     {/* Buttons */}
@@ -2782,9 +2927,11 @@ const Connection: React.FC<ConnectionProps> = ({
                                                 HPF
                                             </Button>
                                         </div>
+                                        {customGroup(channelNames.map((_, i) => i), "All channels")}
                                     </div>
                                 </div>
-                                <div className="flex flex-col space-y-2">
+                                {filterRowsShown && <FilterRows version={filterRowsKey} render={() => (
+                                <div className="flex flex-col space-y-2.5">
                                     {channelNames.map((filterName, index) => (
                                         <div key={filterName} className="flex items-center">
                                             {/* Filter Name */}
@@ -2882,10 +3029,12 @@ const Connection: React.FC<ConnectionProps> = ({
                                                         HPF
                                                     </Button>
                                                 </div>
+                                                {customGroup([index], `Channel ${index + 1}`)}
                                             </div>
                                         </div>
                                     ))}
                                 </div>
+                                )} />}
                             </div>
                         </PopoverContent>
                     </Popover>
@@ -2973,11 +3122,13 @@ const Connection: React.FC<ConnectionProps> = ({
 
                 {isDeviceConnected && !FFTDeviceConnected && !ECGDeviceConnected && (
                     <Popover>
+                        <Tip label="Channel Settings">
                         <PopoverTrigger asChild>
-                            <Button className="flex items-center justify-center select-none whitespace-nowrap rounded-lg" >
+                            <Button aria-label="Channel settings" className="flex items-center justify-center select-none whitespace-nowrap rounded-lg" >
                                 <Settings size={16} />
                             </Button>
                         </PopoverTrigger>
+                        </Tip>
                         <PopoverContent className="w-[30rem] p-4 rounded-md shadow-md text-sm mx-4 mb-2">
                             <TooltipProvider>
                                 <div className={`space-y-6 ${!isDisplay ? "flex justify-center" : ""}`}>
@@ -2986,14 +3137,14 @@ const Connection: React.FC<ConnectionProps> = ({
                                         <div className="flex items-center justify-center rounded-lg ">
                                             <div className="w-full">
                                                 {/* Channels Count & Select All Button */}
-                                                <div className="flex items-center justify-between " >
+                                                <div className="flex items-center justify-between min-h-7 mb-2">
                                                     <h3 className="text-xs font-semibold text-gray-500">
                                                         <span className="font-bold text-gray-600">Channels Count:</span> {selectedChannels.length}
                                                     </h3>
                                                     {!(selectedChannels.length === getMaxSelectableChannels() && manuallySelected) && (
                                                         <button
                                                             onClick={handleSelectAllToggle}
-                                                            className={`px-4 py-1 text-xs font-light rounded-lg transition m-2 ${isSelectAllDisabled
+                                                            className={`px-4 py-1 text-xs font-light rounded-lg transition ${isSelectAllDisabled
                                                                 ? "text-gray-400 bg-gray-200 dark:bg-gray-700 dark:text-gray-500 cursor-not-allowed"
                                                                 : "text-white bg-black hover:bg-gray-700 dark:bg-white dark:text-black dark:border dark:border-gray-500 dark:hover:bg-primary/70"
                                                                 }`}
@@ -3058,8 +3209,10 @@ const Connection: React.FC<ConnectionProps> = ({
                 )}
                 {isDeviceConnected && !isSerial && (
                     <Popover>
+                        <Tip label={batteryLevel === null ? "Battery level" : `Battery ${batteryLevel}%`}>
                         <PopoverTrigger asChild>
                             <Button
+                                aria-label="Battery level"
                                 className={
                                     `flex items-center justify-center select-none whitespace-nowrap rounded-lg ${getBatteryColor(batteryLevel)}`
                                 }
@@ -3067,6 +3220,7 @@ const Connection: React.FC<ConnectionProps> = ({
                                 {getBatteryIcon(batteryLevel)}
                             </Button>
                         </PopoverTrigger>
+                        </Tip>
                         <PopoverContent className="w-fit p-2 mb-2 rounded-md shadow-md text-sm">
                             {!isDeviceConnected ? (
                                 <div className=" ">
