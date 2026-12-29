@@ -133,6 +133,7 @@ type CustomType = "highpass" | "lowpass" | "bandstop";
 type CustomSlot = { spec: FilterSpec; on: boolean };
 type ChannelFilters = Record<CustomType, CustomSlot>;
 const CUSTOM_HINT = "For advanced users who know what they are doing. If you are not sure, leave this off and use the default filters.";
+const CHANNEL_TAB_HEIGHT = 40; // px, the h-10 channel tabs
 const FILTER_ORDER: CustomType[] = ["highpass", "lowpass", "bandstop"];
 // Every channel starts with all three on; the user removes what they don't want.
 const DEFAULT_CHANNEL_FILTERS: ChannelFilters = {
@@ -254,6 +255,7 @@ const Connection: React.FC<ConnectionProps> = ({
     // as they were) but skipped when filtering.
     const customModeRef = useRef(false);
     const [customTarget, setCustomTarget] = useState(0); // channel tab selected in custom mode
+    const [channelTop, setChannelTop] = useState(0); // first channel tab in view
     const [isFilterPopoverOpen, setIsFilterPopoverOpen] = useState(false);
     const [manuallySelected, setManuallySelected] = useState(false); // New state to track manual selection
 
@@ -2110,10 +2112,10 @@ const Connection: React.FC<ConnectionProps> = ({
             {/* Zoom Controls */}
             <div className={`relative w-full flex flex-col ${!isDisplay ? "" : "items-start"} text-sm`}>
                 {/* Zoom Level label positioned at top left with margin/padding */}
-                <p className="text-xs justify-start font-semibold text-gray-500 ">
+                <p className="mb-2 text-xs justify-start font-semibold text-gray-500">
                     <span className="font-bold text-gray-600">Zoom Level:</span> {Zoom}x
                 </p>
-                <div className="relative w-[28rem] flex items-center rounded-lg py-2 border border-gray-300 dark:border-gray-600 mb-4">
+                <div className="relative w-[28rem] flex items-center rounded-lg py-2 border border-gray-300 dark:border-gray-600">
                     {/* Button for setting Zoom to 1 */}
                     <button
                         className="text-gray-700 dark:text-gray-400 mx-2 min-w-9 px-2 py-1 text-center border rounded hover:bg-gray-200 dark:hover:bg-gray-700"
@@ -2147,7 +2149,7 @@ const Connection: React.FC<ConnectionProps> = ({
             {/* Time-Base Selection */}
             {isDisplay && (
                 <div className="relative w-full flex flex-col items-start  text-sm">
-                    <p className="text-xs font-semibold text-gray-500 ">
+                    <p className="mb-2 text-xs font-semibold text-gray-500">
                         <span className="font-bold text-gray-600">Time Base:</span> {timeBase} Seconds
                     </p>
                     <div className="relative w-[28rem] flex items-center rounded-lg py-2 border border-gray-300 dark:border-gray-600">
@@ -2268,7 +2270,23 @@ const Connection: React.FC<ConnectionProps> = ({
                 the panel, sits above it, and keeps its scrollbar on the far (left) side. */}
             <div className="relative w-36 shrink-0">
             <div role="tablist" aria-orientation="vertical" aria-label="Channels"
-                className="thin-scrollbar absolute -right-px bottom-6 left-0 top-0 z-10 flex flex-col overflow-y-auto overflow-x-hidden pl-2 [direction:rtl]">
+                // Shows whole tabs only (its height rounds down to 40 px steps) and snaps to
+                // them. A selected tab scrolled out of view hands over to the nearest one in
+                // view, so the selection never hides.
+                ref={(list) => {
+                    if (!list || list.dataset.placed) return;
+                    list.dataset.placed = "1"; // once per mount: start with the selected tab on top
+                    list.scrollTop = selected * CHANNEL_TAB_HEIGHT;
+                }}
+                onScroll={(e) => {
+                    const list = e.currentTarget;
+                    const top = Math.round(list.scrollTop / CHANNEL_TAB_HEIGHT);
+                    const last = top + Math.max(1, Math.floor((list.clientHeight + 1) / CHANNEL_TAB_HEIGHT)) - 1;
+                    setChannelTop(top);
+                    if (selected < top) setCustomTarget(top);
+                    else if (selected > last) setCustomTarget(last);
+                }}
+                className="thin-scrollbar absolute -right-px bottom-2 left-0 top-0 z-10 flex h-[round(down,calc(100%_-_0.5rem),40px)] snap-y snap-mandatory flex-col overflow-y-auto overflow-x-hidden pl-2 [direction:rtl]">
                 {channelNames.map((name, i) => {
                     const active = i === selected;
                     return (
@@ -2281,14 +2299,14 @@ const Connection: React.FC<ConnectionProps> = ({
                             className={cn(
                                 // 40 px tall, so the tabs keep the height they had. The 1 px of
                                 // padding on inactive tabs stands in for the active tab's left border.
-                                "flex h-10 shrink-0 items-center gap-2 whitespace-nowrap rounded-l-md text-left transition-colors [direction:ltr]",
+                                "flex h-10 shrink-0 snap-start items-center gap-2 whitespace-nowrap rounded-l-md text-left transition-colors [direction:ltr]",
                                 active
                                     ? "border border-r-0 border-input bg-popover px-2"
                                     : "mr-px px-[calc(0.5rem+1px)] text-muted-foreground hover:bg-muted hover:text-foreground",
                             )}
                         >
-                            <span className={cn("text-sm font-semibold", active && "text-foreground")}>{name}</span>
-                            <span className={cn("min-w-0 truncate text-[11px]", active && "font-medium text-green-700 dark:text-green-500")}>
+                            <span className={cn("text-sm font-semibold", active ? "text-foreground" : "text-foreground/75")}>{name}</span>
+                            <span className={cn("min-w-0 truncate text-[11px] font-medium", active ? "text-green-700 dark:text-green-500" : "text-muted-foreground")}>
                                 {customSummary(i)}
                             </span>
                         </button>
@@ -2297,12 +2315,12 @@ const Connection: React.FC<ConnectionProps> = ({
             </div>
             </div>
             <div role="tabpanel" aria-label={`${selectedName} custom filters`}
-                className={cn("flex min-w-0 flex-1 flex-col gap-2 rounded-md border border-input p-3", selected === 0 && "rounded-tl-none")}>
+                className={cn("flex min-w-0 flex-1 flex-col gap-2 rounded-md border border-input p-3", selected === channelTop && "rounded-tl-none")}>
                 {/* Name, cutoff, order, remove/add. Band-stop keeps its 4 Hz default width. */}
                 <div key={selected} className="grid grid-cols-[4.5rem_4.5rem_3.5rem_1.75rem] items-center gap-x-2 gap-y-2 animate-in fade-in-0 duration-150">
                     <span />
-                    <span className="text-[10px] text-muted-foreground">Cutoff Hz</span>
-                    <span className="text-[10px] text-muted-foreground">Order</span>
+                    <span className="text-xs font-medium text-muted-foreground">Cutoff Hz</span>
+                    <span className="text-xs font-medium text-muted-foreground">Order</span>
                     <span />
                     {FILTER_ORDER.map((type) => {
                         const slot = selectedFilters[type];
@@ -2354,10 +2372,9 @@ const Connection: React.FC<ConnectionProps> = ({
     );
 
     // The per-channel rows are about 12 buttons a channel, far more than any
-    // other popover. Mount them in a deferred (time-sliced) render after the
-    // popover opens, and skip them on unrelated renders, so opening or closing
-    // it doesn't hold up incoming samples.
-    const filterRowsShown = React.useDeferredValue(isFilterPopoverOpen);
+    // other popover. The popover stays mounted while closed (just hidden), so
+    // opening it builds nothing and the plot doesn't stutter, and the rows
+    // skip unrelated renders.
     const filterRowsKey = JSON.stringify([
         appliedEXGFiltersRef.current, appliedFiltersRef.current, appliedHPFiltersRef.current,
         channelNames, muscleFilterOnly,
@@ -2435,7 +2452,7 @@ const Connection: React.FC<ConnectionProps> = ({
                                     </Button>
                                 </PopoverTrigger>
                                 </Tip>
-                                <PopoverContent align="start" className="w-64 p-4">
+                                <PopoverContent align="start" sideOffset={12} className="w-64 p-4">
                                     <div className="flex flex-col space-y-4">
                                         <div className="text-sm font-medium">
                                             Set End Time (minutes)
@@ -2499,7 +2516,7 @@ const Connection: React.FC<ConnectionProps> = ({
                                     </Button>
                                 </PopoverTrigger>
                             </Tip>
-                            <PopoverContent align="start" className="w-56 space-y-2 p-3">
+                            <PopoverContent align="start" sideOffset={12} className="w-56 space-y-2 p-3">
                                 <p className="text-xs text-muted-foreground">Optional: the recording is saved under this name when it stops.</p>
                                 {fileNameInput(true)}
                             </PopoverContent>
@@ -2752,7 +2769,7 @@ const Connection: React.FC<ConnectionProps> = ({
                             </Button>
                         </PopoverTrigger>
                         </Tip>
-                        <PopoverContent className="w-50 p-4 mx-4 mb-2">
+                        <PopoverContent forceMount className="w-50 p-4 mx-4 mb-2 data-[state=closed]:hidden">
                             {filterHeader}
                             {/* Cross-fades the views and animates the popover to fit the one shown. */}
                             <ViewSwitch active={customMode ? 1 : 0} views={[(
@@ -2892,7 +2909,7 @@ const Connection: React.FC<ConnectionProps> = ({
                                         </div>
                                     </div>
                                 </div>
-                                {filterRowsShown && <FilterRows version={filterRowsVersion} render={() => (
+                                {<FilterRows version={filterRowsVersion} render={() => (
                                 <div className="flex flex-col space-y-2.5">
                                     {channelNames.map((filterName, index) => (
                                         <div key={filterName} className="flex items-center">
@@ -3053,7 +3070,7 @@ const Connection: React.FC<ConnectionProps> = ({
                             </Button>
                         </PopoverTrigger>
                         </Tip>
-                        <PopoverContent className="w-50 p-4 mx-4 mb-2">
+                        <PopoverContent forceMount className="w-50 p-4 mx-4 mb-2 data-[state=closed]:hidden">
                             {filterHeader}
                             {/* Cross-fades the views and animates the popover to fit the one shown. */}
                             <ViewSwitch active={customMode ? 1 : 0} views={[(
@@ -3153,7 +3170,7 @@ const Connection: React.FC<ConnectionProps> = ({
                                         </div>
                                     </div>
                                 </div>
-                                {filterRowsShown && <FilterRows version={filterRowsVersion} render={() => (
+                                {<FilterRows version={filterRowsVersion} render={() => (
                                 <div className="flex flex-col space-y-2.5">
                                     {channelNames.map((filterName, index) => (
                                         <div key={filterName} className="flex items-center">

@@ -90,8 +90,8 @@ export default function RecordingsMenu({ recording, list, width, download, remov
                 </Button>
             </PopoverTrigger>
             </Tip>
-            <PopoverContent aria-label="Recordings" collisionPadding={12} side="top" sideOffset={8}
-                className="w-[min(27rem,calc(100vw-24px))] max-h-[var(--radix-popover-content-available-height)] overflow-y-auto space-y-3 rounded-xl p-3 sm:p-4 shadow-lg">
+            <PopoverContent aria-label="Recordings" collisionPadding={12} side="top" sideOffset={12}
+                className="w-[min(27rem,calc(100vw-24px))] max-h-[var(--radix-popover-content-available-height)] overflow-y-auto space-y-3 rounded-md p-3 sm:p-4">
                 {picker ? <>
                     <h3 className="font-semibold">Choose channels</h3>
                     <RecordingName name={picker.name} />

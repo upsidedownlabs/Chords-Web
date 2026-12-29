@@ -14,10 +14,13 @@ const PopoverAnchor = PopoverPrimitive.Anchor
 const PopoverContent = React.forwardRef<
   React.ElementRef<typeof PopoverPrimitive.Content>,
   React.ComponentPropsWithoutRef<typeof PopoverPrimitive.Content>
->(({ className, align = "center", sideOffset = 4, ...props }, ref) => (
-  <PopoverPrimitive.Portal>
+>(({ className, align = "center", sideOffset = 4, forceMount, ...props }, ref) => (
+  // forceMount keeps the content mounted while closed (hide it with
+  // data-[state=closed]:hidden), so opening it doesn't build it again.
+  <PopoverPrimitive.Portal forceMount={forceMount}>
     <PopoverPrimitive.Content
       ref={ref}
+      forceMount={forceMount}
       align={align}
       sideOffset={sideOffset}
       className={cn(

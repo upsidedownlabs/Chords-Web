@@ -3,14 +3,18 @@ import { frequencyResponse, type Section } from "@/lib/butterworth";
 
 // Gain plot, 0 Hz to Nyquist, clamped to [-80, +5] dB. Dashed lines mark the
 // cutoffs. `small` suits a narrow panel: fewer ticks, larger relative text.
-export function ResponseChart({ sos, rate, edges, label, small = false }: {
+type Props = {
     sos: Section[];
     rate: number;
     edges: number[];
     label: string;
     small?: boolean;
-}) {
-    const [W, H, L, R, T, B, font] = small ? [300, 150, 30, 8, 8, 22, 11] : [640, 220, 44, 12, 10, 30, 11];
+};
+
+// Redraws only when the filter changes: callers pass new arrays on every render.
+export const ResponseChart = React.memo(function ResponseChart({ sos, rate, edges, label, small = false }: Props) {
+    // The small chart is scaled down to fit, so its font is larger in chart units.
+    const [W, H, L, R, T, B, font] = small ? [300, 160, 36, 8, 10, 26, 15] : [640, 220, 44, 12, 10, 30, 11];
     const MIN = -80, MAX = 5;
     const nyquist = rate / 2;
     const x = (hz: number) => L + (hz / nyquist) * (W - L - R);
@@ -25,7 +29,7 @@ export function ResponseChart({ sos, rate, edges, label, small = false }: {
         <svg viewBox={`0 0 ${W} ${H}`} className="h-full max-h-full w-full text-muted-foreground" role="img" aria-label={label}>
             {levels.map((db) => (
                 <g key={db}>
-                    <line x1={L} x2={W - R} y1={y(db)} y2={y(db)} stroke="currentColor" strokeOpacity={db === 0 ? 0.45 : 0.15} />
+                    <line x1={L} x2={W - R} y1={y(db)} y2={y(db)} stroke="hsl(var(--control-border))" strokeOpacity={db === 0 ? 1 : 0.4} />
                     <text x={L - 6} y={y(db) + 4} textAnchor="end" fontSize={font} fill="currentColor">{db}</text>
                 </g>
             ))}
@@ -38,9 +42,11 @@ export function ResponseChart({ sos, rate, edges, label, small = false }: {
             {!small && <text x={W - R} y={H - 10} textAnchor="end" fontSize={font} fill="currentColor" dy="-14">Hz</text>}
             <text x={L - 6} y={T - 1} textAnchor="end" fontSize={font} fill="currentColor" dy="-1">{small ? "" : "dB"}</text>
             {edges.map((hz, i) => (
-                <line key={i} x1={x(hz)} x2={x(hz)} y1={T} y2={H - B} stroke="currentColor" strokeDasharray="4 4" strokeOpacity={0.5} />
+                <line key={i} x1={x(hz)} x2={x(hz)} y1={T} y2={H - B} stroke="hsl(var(--control-border))" strokeDasharray="4 4" />
             ))}
             <polyline points={points} fill="none" stroke="hsl(var(--primary))" strokeWidth={2} strokeLinejoin="round" />
         </svg>
     );
-}
+}, (a, b) =>
+    a.rate === b.rate && a.label === b.label && a.small === b.small &&
+    a.edges.join() === b.edges.join() && JSON.stringify(a.sos) === JSON.stringify(b.sos));

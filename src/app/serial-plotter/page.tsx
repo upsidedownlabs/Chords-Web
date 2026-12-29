@@ -396,9 +396,9 @@ const SerialPlotter = () => {
                 {/* Plotter */}
                 {viewMode !== "monitor" && (
                     <div className="w-full flex flex-col flex-grow min-h-[40vh]">
-                        <div className="border shadow-lg bg-[#1a1a2e] p-2 w-full h-full flex flex-col">
+                        <div className="border shadow-lg bg-[#1a1a2e] p-2 w-full h-full flex flex-col rounded-xl overflow-hidden">
                             <div className="canvas-container w-full h-full flex items-center justify-center overflow-hidden">
-                                <canvas ref={canvasRef} className="w-full h-full" />
+                                <canvas ref={canvasRef} className="w-full h-full rounded-lg" />
                             </div>
                         </div>
                     </div>
@@ -408,7 +408,7 @@ const SerialPlotter = () => {
                 {viewMode !== "plotter" && (
                     <div
                         ref={rawDataRef}
-                        className="w-full border shadow-lg bg-[#1a1a2e] text-white overflow-auto flex flex-col"
+                        className="w-full border shadow-lg bg-[#1a1a2e] text-white overflow-auto flex flex-col rounded-xl"
                         style={{
                             height: viewMode === "monitor" ? "calc(100vh - 100px)" : "35vh",
                             maxHeight: viewMode === "monitor" ? "calc(100vh - 100px)" : "35vh",

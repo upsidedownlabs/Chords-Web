@@ -20,7 +20,10 @@ export function ViewSwitch({ active, views, className }: {
         const view = refs.current[active];
         if (!view) return;
         // Follow the shown view as its content changes too (rows mounting, a field appearing).
-        const measure = () => setSize({ width: view.offsetWidth, height: view.offsetHeight });
+        // A hidden view measures 0 x 0; keep the last size until it shows again.
+        const measure = () => {
+            if (view.offsetWidth || view.offsetHeight) setSize({ width: view.offsetWidth, height: view.offsetHeight });
+        };
         measure();
         const observer = new ResizeObserver(measure);
         observer.observe(view);
