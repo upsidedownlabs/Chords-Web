@@ -22,6 +22,7 @@ import {
     Circle,
     CircleStop,
     CircleX,
+    FilePenLine,
     X,
     Plus,
     Infinity,
@@ -2364,6 +2365,23 @@ const Connection: React.FC<ConnectionProps> = ({
     // Filter changes redraw the rows in the background, so the buttons stay responsive.
     const filterRowsVersion = React.useDeferredValue(filterRowsKey);
 
+    const fileNameInput = (autoFocus = false) => (
+        <Input
+            type="text"
+            placeholder="File name"
+            aria-label="Recording file name (optional)"
+            value={recordingName}
+            maxLength={50}
+            autoFocus={autoFocus}
+            onChange={(e) => {
+                setRecordingName(e.target.value);
+                recordingNameRef.current = e.target.value;
+            }}
+            onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+            className="h-9 w-full rounded-lg"
+        />
+    );
+
     const bypassed = isDeviceConnected && !ratePending && !customMode && (
         Object.values(appliedEXGFiltersRef.current).some(mode => !isFilterAvailable('exg', mode, currentSamplingRate)) ||
         Object.values(appliedFiltersRef.current).some(mode => !isFilterAvailable('notch', mode, currentSamplingRate)) ||
@@ -2459,28 +2477,33 @@ const Connection: React.FC<ConnectionProps> = ({
                                     </div>
                                 </PopoverContent>
                         </div>
+                        {/* From 1230 px, where the other buttons show their labels: the name box.
+                            Narrower, an icon like theirs that opens the same box. */}
                         <TooltipProvider>
                             <Tooltip>
                                 <TooltipTrigger asChild>
-                                    <Input
-                                        type="text"
-                                        placeholder="File name"
-                                        aria-label="Recording file name (optional)"
-                                        value={recordingName}
-                                        maxLength={50}
-                                        onChange={(e) => {
-                                            setRecordingName(e.target.value);
-                                            recordingNameRef.current = e.target.value;
-                                        }}
-                                        onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
-                                        className="h-9 w-24 min-w-16 shrink rounded-lg"
-                                    />
+                                    <div className="hidden w-24 min-w-16 shrink min-[1230px]:block">{fileNameInput()}</div>
                                 </TooltipTrigger>
                                 <TooltipContent>
                                     <p>Optional: the recording is saved under this name when it stops</p>
                                 </TooltipContent>
                             </Tooltip>
                         </TooltipProvider>
+                        <Popover>
+                            <Tip label={recordingName ? `File name: ${recordingName}` : "Set file name (optional)"}>
+                                <PopoverTrigger asChild>
+                                    <Button variant="outline" size="sm" aria-label="Recording file name (optional)"
+                                        className="relative h-9 w-9 shrink-0 rounded-lg p-0 min-[1230px]:hidden">
+                                        <FilePenLine className="h-4 w-4" />
+                                        {recordingName && <span aria-hidden className="absolute right-1 top-1 size-1.5 rounded-full bg-primary" />}
+                                    </Button>
+                                </PopoverTrigger>
+                            </Tip>
+                            <PopoverContent align="start" className="w-56 space-y-2 p-3">
+                                <p className="text-xs text-muted-foreground">Optional: the recording is saved under this name when it stops.</p>
+                                {fileNameInput(true)}
+                            </PopoverContent>
+                        </Popover>
                     </div>
                     </PopoverAnchor>
                     </Popover>
