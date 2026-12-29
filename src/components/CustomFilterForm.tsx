@@ -12,11 +12,13 @@ type Props = {
     /** Tighter spacing for the Filter popover. */
     compact?: boolean;
     disabled?: boolean;
+    /** Leave out the type menu when the caller picks the type itself (tabs). */
+    hideType?: boolean;
 };
 
 // Holds the typed text so "0." or an empty field survives while editing.
 // Remount it (change its key) to show a design that changed elsewhere.
-export default function CustomFilterForm({ spec, onChange, compact, disabled }: Props) {
+export default function CustomFilterForm({ spec, onChange, compact, disabled, hideType }: Props) {
     const id = useId();
     const [order, setOrder] = useState(String(spec.order));
     const [freq, setFreq] = useState(String(spec.freq));
@@ -27,7 +29,7 @@ export default function CustomFilterForm({ spec, onChange, compact, disabled }: 
 
     return (
         <fieldset disabled={disabled} className={cn("grid grid-cols-2", compact ? "gap-2" : "gap-3")}>
-            <div className="col-span-2 space-y-1">
+            <div className={cn("col-span-2 space-y-1", hideType && "hidden")}>
                 <Label htmlFor={`${id}-type`} className="text-xs text-muted-foreground">Filter type</Label>
                 <select
                     id={`${id}-type`}

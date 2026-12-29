@@ -4,10 +4,11 @@ import React, { useState, useRef, useCallback, useEffect } from "react";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { EXGFilter, Notch, HighPassFilter, isFilterAvailable } from './filters';
-import { SosFilter, describe, designProblem, designSOS, type FilterSpec, type Section } from '@/lib/butterworth';
-import { loadCustomSpec, onCustomSpecChange, saveCustomSpec } from '@/lib/customFilterStore';
-import CustomFilterForm from './CustomFilterForm';
-import Link from "next/link";
+import { SosFilter, designProblem, designSOS, FILTER_TYPE_LABEL, MAX_ORDER, type FilterSpec } from '@/lib/butterworth';
+import { Switch } from './ui/switch';
+import { ViewSwitch } from './ui/view-switch';
+import { ResponseChart } from './ResponseChart';
+import { cn } from "@/lib/utils";
 import { INFO_UUID, readBandInfo, SESSION_UUID, sessionCharacteristic, BandSession, type BandTime, Delivery } from './bandInfo';
 import { BleNotifications, type StreamService } from './bleNotifications';
 import { legacyLiteProfile, cachedBleRate, createSignalMonitor, rememberBleRate } from './bleRate';
@@ -21,6 +22,8 @@ import {
     Circle,
     CircleStop,
     CircleX,
+    X,
+    Plus,
     Infinity,
     Pause,
     Play,
@@ -122,6 +125,55 @@ const MAX_RECORDING_MS = 24 * 60 * 60 * 1000; // recordings stop after 24 h at t
 let bleConnecting = false;
 let bleClosing: Promise<void> | null = null;
 
+// Custom mode runs a high-pass, a low-pass and a 50 Hz band-stop on each
+// channel, in that order. Only the cutoff (the band-stop's centre) is set in
+// the menu; the order and the band-stop's width are fixed.
+type CustomType = "highpass" | "lowpass" | "bandstop";
+type CustomSlot = { spec: FilterSpec; on: boolean };
+type ChannelFilters = Record<CustomType, CustomSlot>;
+const CUSTOM_HINT = "For advanced users who know what they are doing. If you are not sure, leave this off and use the default filters.";
+const FILTER_ORDER: CustomType[] = ["highpass", "lowpass", "bandstop"];
+// Every channel starts with all three on; the user removes what they don't want.
+const DEFAULT_CHANNEL_FILTERS: ChannelFilters = {
+    highpass: { spec: { type: "highpass", order: 2, freq: 0.1, width: 10 }, on: true },
+    lowpass: { spec: { type: "lowpass", order: 2, freq: 30, width: 10 }, on: true },
+    bandstop: { spec: { type: "bandstop", order: 2, freq: 50, width: 4 }, on: true },
+};
+
+// A cutoff box that keeps what is typed ("0.", "") and passes on only usable
+// numbers. Leaving it with an unusable entry puts the last good value back.
+// Keeps the typed text while it is not a valid value yet; commits only valid
+// numbers, and shows the committed value again on blur.
+function SpecInput({ value, onChange, disabled, label, integer = false, max = Number.POSITIVE_INFINITY }: {
+    value: number;
+    onChange: (value: number) => void;
+    disabled?: boolean;
+    label: string;
+    integer?: boolean;
+    max?: number;
+}) {
+    const [draft, setDraft] = useState(String(value));
+    return (
+        <Input
+            type="number" inputMode={integer ? "numeric" : "decimal"}
+            min={integer ? 1 : 0} max={Number.isFinite(max) ? max : undefined} step={integer ? 1 : "any"}
+            value={draft}
+            disabled={disabled}
+            aria-label={label}
+            onChange={(e) => {
+                setDraft(e.target.value);
+                const next = Number(e.target.value);
+                if (e.target.value !== "" && Number.isFinite(next) && next > 0 && next <= max
+                    && (!integer || Number.isInteger(next))) onChange(next);
+            }}
+            onBlur={() => setDraft(String(value))}
+            onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+            title={label}
+            className="h-8 w-full px-2 text-sm tabular-nums"
+        />
+    );
+}
+
 // Re-renders only when `version` changes. The filter handlers in `render` only
 // touch refs and dispatchers, so an older copy of them stays correct.
 const FilterRows = React.memo(
@@ -195,6 +247,12 @@ const Connection: React.FC<ConnectionProps> = ({
     const recordingActive = recordingMode !== null;
     const [reserving, setReserving] = useState(false);
     const reservationRef = useRef<{ cancelled: boolean } | null>(null);
+    // Custom mode replaces the built-in filters; their settings come back when it is switched off.
+    const [customMode, setCustomMode] = useState(false);
+    // On in custom mode: the built-in selections are kept (so their rows stay
+    // as they were) but skipped when filtering.
+    const customModeRef = useRef(false);
+    const [customTarget, setCustomTarget] = useState(0); // channel tab selected in custom mode
     const [isFilterPopoverOpen, setIsFilterPopoverOpen] = useState(false);
     const [manuallySelected, setManuallySelected] = useState(false); // New state to track manual selection
 
@@ -1165,10 +1223,10 @@ const Connection: React.FC<ConnectionProps> = ({
             channelData.push(!samplingrateref.current ? sample / 2048 :
                 applyCustomFilter(channel, notchFiltersRef.current[channel].process(
                     EXGFiltersRef.current[channel].process(
-                        onehighRef.current[channel].process(sample, appliedHPFiltersRef.current[channel] || 0),
-                        appliedEXGFiltersRef.current[channel] || 0
+                        onehighRef.current[channel].process(sample, customModeRef.current ? 0 : appliedHPFiltersRef.current[channel] || 0),
+                        customModeRef.current ? 0 : appliedEXGFiltersRef.current[channel] || 0
                     ),
-                    appliedFiltersRef.current[channel] || 0
+                    customModeRef.current ? 0 : appliedFiltersRef.current[channel] || 0
                 ))
             );
         }
@@ -1652,44 +1710,47 @@ const Connection: React.FC<ConnectionProps> = ({
     const appliedHPFiltersRef = React.useRef<{ [key: number]: number }>({});
     const [, forceHPFUpdate] = React.useReducer((x) => x + 1, 0);
 
-    // Custom Butterworth filter: one design (shared with the filter generator
-    // page), switched on per channel, run after the built-in filters.
-    const [customSpec, setCustomSpecState] = useState<FilterSpec>(loadCustomSpec);
-    const [customRevision, setCustomRevision] = useState(0); // remounts the form after an edit in another tab
-    const customSpecRef = useRef(customSpec);
-    // Channels with the custom filter on: state for the menu, mirrored in a ref for the sample loop.
+    // Custom Butterworth filters, used in custom mode in place of the built-in
+    // ones. Each channel has a high-pass, low-pass, band-pass and band-stop,
+    // each with its own settings and switch, run one after another.
+    const [channelFilters, setChannelFiltersState] = useState<Readonly<Record<number, ChannelFilters>>>({});
+    const channelFiltersRef = useRef(channelFilters);
+    const setChannelFilters = (next: Readonly<Record<number, ChannelFilters>>) => {
+        channelFiltersRef.current = next;
+        setChannelFiltersState(next);
+    };
+    const filtersFor = (channel: number) => channelFilters[channel] ?? DEFAULT_CHANNEL_FILTERS;
+    const setChannelFilter = (channel: number, type: CustomType, patch: Partial<CustomSlot>) => {
+        const current = channelFiltersRef.current[channel] ?? DEFAULT_CHANNEL_FILTERS;
+        setChannelFilters({ ...channelFiltersRef.current, [channel]: { ...current, [type]: { ...current[type], ...patch } } });
+    };
+    // Channels in custom mode: state for the menu, mirrored in a ref for the sample loop.
     const [customChannels, setCustomChannelsState] = useState<ReadonlySet<number>>(() => new Set());
     const appliedCustomRef = useRef<ReadonlySet<number>>(customChannels);
     const setCustomChannels = (next: ReadonlySet<number>) => {
         appliedCustomRef.current = next;
         setCustomChannelsState(next);
     };
-    // Sections for (spec, rate), with one filter per channel built on first use.
-    const customBankRef = useRef<{ spec: FilterSpec | null; rate: number; sos: Section[] | null; filters: SosFilter[] }>(
-        { spec: null, rate: 0, sos: null, filters: [] });
-
-    const setCustomSpec = (spec: FilterSpec) => {
-        customSpecRef.current = spec;
-        setCustomSpecState(spec);
-        saveCustomSpec(spec);
-    };
-    useEffect(() => onCustomSpecChange((spec) => {
-        customSpecRef.current = spec;
-        setCustomSpecState(spec);
-        setCustomRevision((n) => n + 1);
-    }), []);
+    // One filter per channel and type, rebuilt when its design or the sampling rate changes.
+    const customBankRef = useRef<Partial<Record<CustomType, { spec: FilterSpec; rate: number; filter: SosFilter | null }>>[]>([]);
 
     const applyCustomFilter = (channel: number, value: number): number => {
         if (!appliedCustomRef.current.has(channel)) return value;
-        const bank = customBankRef.current;
+        const filters = channelFiltersRef.current[channel] ?? DEFAULT_CHANNEL_FILTERS;
         const rate = samplingrateref.current;
-        if (bank.spec !== customSpecRef.current || bank.rate !== rate) {
-            // New design or rate: rebuild, so no state from old coefficients carries over.
-            customBankRef.current = { spec: customSpecRef.current, rate, sos: designSOS(customSpecRef.current, rate), filters: [] };
+        const banks = (customBankRef.current[channel] ??= {});
+        for (const type of FILTER_ORDER) {
+            const { spec, on } = filters[type];
+            if (!on) continue;
+            let bank = banks[type];
+            if (!bank || bank.spec !== spec || bank.rate !== rate) {
+                // New design or rate: rebuild, so no state from old coefficients carries over.
+                const sos = designSOS(spec, rate);
+                bank = banks[type] = { spec, rate, filter: sos ? new SosFilter(sos) : null };
+            }
+            if (bank.filter) value = bank.filter.process(value); // null: invalid at this rate, bypassed
         }
-        const { sos, filters } = customBankRef.current;
-        if (!sos) return value; // bypassed: design invalid at this rate
-        return (filters[channel] ??= new SosFilter(sos)).process(value);
+        return value;
     };
 
     const setCustomFilter = (channels: number[], on: boolean) => {
@@ -1697,7 +1758,7 @@ const Connection: React.FC<ConnectionProps> = ({
         channels.forEach((channel) => {
             if (on) next.add(channel);
             else next.delete(channel);
-            delete customBankRef.current.filters[channel]; // start from rest when switched back on
+            delete customBankRef.current[channel]; // start from rest when switched back on
         });
         setCustomChannels(next);
     };
@@ -1734,7 +1795,10 @@ const Connection: React.FC<ConnectionProps> = ({
     // Set defaults before the first sample, not when rate detection rebuilds the filters.
     function resetSessionFilters(channelCount: number, band: boolean) {
         setCustomChannels(new Set());
-        customBankRef.current.filters = [];
+        customBankRef.current = [];
+        setChannelFilters({});
+        setCustomMode(false);
+        customModeRef.current = false;
         appliedFiltersRef.current = {};
         appliedEXGFiltersRef.current = {};
         appliedHPFiltersRef.current = {};
@@ -1852,9 +1916,10 @@ const Connection: React.FC<ConnectionProps> = ({
                             row.push(value);
                             continue;
                         }
-                        const high = filter.high.process(value, appliedHPFiltersRef.current[channel] || 0);
-                        const exg = filter.exg.process(high, appliedEXGFiltersRef.current[channel]);
-                        row.push(applyCustomFilter(channel, filter.notch.process(exg, appliedFiltersRef.current[channel])));
+                        const builtIn = !customModeRef.current;
+                        const high = filter.high.process(value, builtIn ? appliedHPFiltersRef.current[channel] || 0 : 0);
+                        const exg = filter.exg.process(high, builtIn ? appliedEXGFiltersRef.current[channel] : 0);
+                        row.push(applyCustomFilter(channel, filter.notch.process(exg, builtIn ? appliedFiltersRef.current[channel] : 0)));
                     }
                     deliverSignal(row);
                     if (previous !== null && counter !== (previous + 1) % 256) {
@@ -2001,7 +2066,10 @@ const Connection: React.FC<ConnectionProps> = ({
         appliedEXGFiltersRef.current = {};
         appliedHPFiltersRef.current = {};
         setCustomChannels(new Set());
-        customBankRef.current.filters = [];
+        customBankRef.current = [];
+        setChannelFilters({});
+        setCustomMode(false);
+        customModeRef.current = false;
         forceUpdate();
         forceEXGUpdate();
 
@@ -2112,50 +2180,176 @@ const Connection: React.FC<ConnectionProps> = ({
         </>
     );
 
-    const customProblem = currentSamplingRate > 0 ? designProblem(customSpec, currentSamplingRate) : null;
-    const customGroup = (channels: number[], label: string) => (
-        <div className="flex border border-input rounded-xl items-center mx-0 px-0">
-            <Button
-                variant="outline"
-                size="sm"
-                aria-label={`${label}: custom filter off`}
-                aria-pressed={channels.every((channel) => !customChannels.has(channel))}
-                onClick={() => setCustomFilter(channels, false)}
-                className="rounded-xl rounded-r-none border-0 aria-pressed:bg-red-700 aria-pressed:text-white"
-            >
-                <CircleOff size={17} />
-            </Button>
-            <Button
-                variant="outline"
-                size="sm"
-                title={customProblem ?? `Custom: ${describe(customSpec)}`}
-                aria-label={`${label}: custom filter (${describe(customSpec)})`}
-                aria-pressed={channels.length > 0 && channels.every((channel) => customChannels.has(channel))}
-                disabled={customProblem !== null}
-                onClick={() => setCustomFilter(channels, true)}
-                className="rounded-xl rounded-l-none border-0 whitespace-nowrap aria-pressed:bg-green-700 aria-pressed:text-white"
-            >
-                Custom
-            </Button>
+    // Custom mode: the built-in filters are switched off and each channel runs
+    // its own high-pass, low-pass, band-pass and band-stop, set from tabs here.
+    const customProblemFor = (spec: FilterSpec) =>
+        currentSamplingRate > 0 ? designProblem(spec, currentSamplingRate) : null;
+    const allChannels = channelNames.map((_, i) => i);
+    const switchCustomMode = (on: boolean) => {
+        if (on === customMode) return;
+        // The built-in selections stay as they are, so their rows don't change
+        // when custom mode is switched off again.
+        customModeRef.current = on;
+        if (on) {
+            // Each channel starts with all three filters on, or keeps its settings from earlier.
+            setChannelFilters(Object.fromEntries(allChannels.map((channel) =>
+                [channel, channelFiltersRef.current[channel] ?? DEFAULT_CHANNEL_FILTERS])));
+            setCustomFilter(allChannels, true);
+        } else {
+            setCustomFilter(allChannels, false);
+        }
+        setCustomMode(on);
+    };
+    const SHORT: Record<CustomType, string> = { highpass: "HP", lowpass: "LP", bandstop: "BS" };
+    const slotProblem = (slot: CustomSlot) => slot.on ? customProblemFor(slot.spec) : null;
+    // Problems go to the stream warning toast, naming the channel and filter.
+    const customIssue = (() => {
+        for (const channel of customChannels) {
+            const name = channelNames[channel] ?? `CH${channel + 1}`;
+            const filters = filtersFor(channel);
+            for (const type of FILTER_ORDER) {
+                const problem = slotProblem(filters[type]);
+                if (problem) return `${name} ${FILTER_TYPE_LABEL[type].toLowerCase()} is bypassed: ${problem}`;
+            }
+            // Both still run, but together they block the whole signal.
+            const { highpass, lowpass } = filters;
+            if (highpass.on && lowpass.on && highpass.spec.freq >= lowpass.spec.freq) {
+                return `${name}: the high-pass cutoff (${highpass.spec.freq} Hz) must be below the low-pass cutoff (${lowpass.spec.freq} Hz), or almost no signal gets through.`;
+            }
+        }
+        return null;
+    })();
+    const customSummary = (channel: number) => {
+        const on = FILTER_ORDER.filter((type) => filtersFor(channel)[type].on);
+        return on.length ? on.map((type) => SHORT[type]).join(" · ") : "No filter";
+    };
+    const selected = Math.min(customTarget, Math.max(0, channelNames.length - 1));
+    const selectedName = channelNames[selected] ?? `CH${selected + 1}`;
+    const selectedFilters = filtersFor(selected);
+    // The graph shows the selected channel's filters together, as they run.
+    const graphSos = currentSamplingRate > 0
+        ? FILTER_ORDER.flatMap((type) => {
+            const { spec, on } = selectedFilters[type];
+            return on ? designSOS(spec, currentSamplingRate) ?? [] : [];
+        })
+        : [];
+    const graphEdges = FILTER_ORDER.flatMap((type) => {
+        const { spec, on } = selectedFilters[type];
+        return on ? [spec.freq] : [];
+    });
+
+    const filterHeader = (
+        <div className="mb-3 flex items-center justify-between gap-4 border-b border-border pb-3">
+            <span className="flex items-center gap-2 text-sm font-semibold">
+                <FilterIcon size={15} /> Filter
+            </span>
+            <Tip label={<span className="block max-w-56">{CUSTOM_HINT}</span>}>
+                <label className="flex cursor-pointer items-center gap-2 text-sm font-medium">
+                    Custom
+                    <Switch
+                        checked={customMode}
+                        onCheckedChange={switchCustomMode}
+                        aria-label="Custom filters"
+                        aria-description={CUSTOM_HINT}
+                        className="data-[state=checked]:bg-green-700"
+                    />
+                </label>
+            </Tip>
         </div>
     );
-    const customDesigner = (
-        <details className="group rounded-lg border border-input text-sm">
-            <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-3 py-2 select-none">
-                <span className="font-semibold">Custom filter</span>
-                <span className="truncate text-xs text-muted-foreground">{describe(customSpec)}</span>
-                <ChevronUp size={15} className="shrink-0 rotate-180 opacity-70 transition-transform group-open:rotate-0" />
-            </summary>
-            <div className="space-y-2 border-t px-3 py-3">
-                <CustomFilterForm key={customRevision} spec={customSpec} onChange={setCustomSpec} compact />
-                {customProblem
-                    ? <p role="alert" className="text-xs text-destructive">{customProblem}</p>
-                    : <p className="text-xs text-muted-foreground">Switch it on with <strong>Custom</strong> below. It runs after the other filters, at {currentSamplingRate} Hz.</p>}
-                <Link href="/filter-generator" target="_blank" className="inline-block text-xs text-primary underline underline-offset-2">
-                    Get Arduino code for this filter
-                </Link>
+
+    // Folder-style channel tabs open into one panel: a row per filter with its
+    // cutoff and a remove/add button, and the selected channel's response below.
+    const customPanel = (
+        <div className="flex w-[27rem] max-w-full">
+            {/* The channel list takes no height of its own: the panel's rows and graph set
+                it, and many channels scroll. It is 1 px wider so the selected tab opens into
+                the panel, sits above it, and keeps its scrollbar on the far (left) side. */}
+            <div className="relative w-36 shrink-0">
+            <div role="tablist" aria-orientation="vertical" aria-label="Channels"
+                className="thin-scrollbar absolute -right-px bottom-6 left-0 top-0 z-10 flex flex-col overflow-y-auto overflow-x-hidden pl-2 [direction:rtl]">
+                {channelNames.map((name, i) => {
+                    const active = i === selected;
+                    return (
+                        <button
+                            key={name}
+                            type="button"
+                            role="tab"
+                            aria-selected={active}
+                            onClick={() => setCustomTarget(i)}
+                            className={cn(
+                                // 40 px tall, so the tabs keep the height they had. The 1 px of
+                                // padding on inactive tabs stands in for the active tab's left border.
+                                "flex h-10 shrink-0 items-center gap-2 whitespace-nowrap rounded-l-md text-left transition-colors [direction:ltr]",
+                                active
+                                    ? "border border-r-0 border-input bg-popover px-2"
+                                    : "mr-px px-[calc(0.5rem+1px)] text-muted-foreground hover:bg-muted hover:text-foreground",
+                            )}
+                        >
+                            <span className={cn("text-sm font-semibold", active && "text-foreground")}>{name}</span>
+                            <span className={cn("min-w-0 truncate text-[11px]", active && "font-medium text-green-700 dark:text-green-500")}>
+                                {customSummary(i)}
+                            </span>
+                        </button>
+                    );
+                })}
             </div>
-        </details>
+            </div>
+            <div role="tabpanel" aria-label={`${selectedName} custom filters`}
+                className={cn("flex min-w-0 flex-1 flex-col gap-2 rounded-md border border-input p-3", selected === 0 && "rounded-tl-none")}>
+                {/* Name, cutoff, order, remove/add. Band-stop keeps its 4 Hz default width. */}
+                <div key={selected} className="grid grid-cols-[4.5rem_4.5rem_3.5rem_1.75rem] items-center gap-x-2 gap-y-2 animate-in fade-in-0 duration-150">
+                    <span />
+                    <span className="text-[10px] text-muted-foreground">Cutoff Hz</span>
+                    <span className="text-[10px] text-muted-foreground">Order</span>
+                    <span />
+                    {FILTER_ORDER.map((type) => {
+                        const slot = selectedFilters[type];
+                        const name = `${selectedName} ${FILTER_TYPE_LABEL[type].toLowerCase()}`;
+                        const set = (patch: Partial<FilterSpec>) =>
+                            setChannelFilter(selected, type, { spec: { ...slot.spec, ...patch } });
+                        return (
+                            <div key={type} className={cn("contents [&>*]:transition-opacity", !slot.on && "[&>*:not(button)]:opacity-50")}>
+                                <span className="whitespace-nowrap text-xs font-semibold">{FILTER_TYPE_LABEL[type]}</span>
+                                <SpecInput
+                                    value={slot.spec.freq}
+                                    onChange={(freq) => set({ freq })}
+                                    disabled={!slot.on}
+                                    label={`${name} ${type === "bandstop" ? "centre" : "cutoff"} (Hz)`}
+                                />
+                                <SpecInput
+                                    value={slot.spec.order}
+                                    onChange={(order) => set({ order })}
+                                    disabled={!slot.on}
+                                    integer
+                                    max={MAX_ORDER}
+                                    label={`${name} order (1–${MAX_ORDER})`}
+                                />
+                                <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    className="h-7 w-7 p-0"
+                                    title={slot.on ? `Remove ${FILTER_TYPE_LABEL[type].toLowerCase()}` : `Add ${FILTER_TYPE_LABEL[type].toLowerCase()}`}
+                                    aria-label={`${slot.on ? "Remove" : "Add"} ${name}`}
+                                    onClick={() => setChannelFilter(selected, type, { on: !slot.on })}
+                                >
+                                    {slot.on ? <X size={15} /> : <Plus size={15} />}
+                                </Button>
+                            </div>
+                        );
+                    })}
+                </div>
+                {currentSamplingRate > 0 && (
+                    <ResponseChart
+                        small
+                        sos={graphSos}
+                        rate={currentSamplingRate}
+                        edges={graphEdges}
+                        label={`${selectedName} filter response at ${currentSamplingRate} Hz`}
+                    />
+                )}
+            </div>
+        </div>
     );
 
     // The per-channel rows are about 12 buttons a channel, far more than any
@@ -2165,19 +2359,21 @@ const Connection: React.FC<ConnectionProps> = ({
     const filterRowsShown = React.useDeferredValue(isFilterPopoverOpen);
     const filterRowsKey = JSON.stringify([
         appliedEXGFiltersRef.current, appliedFiltersRef.current, appliedHPFiltersRef.current,
-        channelNames, muscleFilterOnly, [...customChannels], customProblem, describe(customSpec),
+        channelNames, muscleFilterOnly,
     ]);
+    // Filter changes redraw the rows in the background, so the buttons stay responsive.
+    const filterRowsVersion = React.useDeferredValue(filterRowsKey);
 
-    const bypassed = isDeviceConnected && !ratePending && (
+    const bypassed = isDeviceConnected && !ratePending && !customMode && (
         Object.values(appliedEXGFiltersRef.current).some(mode => !isFilterAvailable('exg', mode, currentSamplingRate)) ||
         Object.values(appliedFiltersRef.current).some(mode => !isFilterAvailable('notch', mode, currentSamplingRate)) ||
-        Object.values(appliedHPFiltersRef.current).some(mode => !isFilterAvailable('highpass', mode, currentSamplingRate)) ||
-        (customChannels.size > 0 && designProblem(customSpec, currentSamplingRate) !== null)
+        Object.values(appliedHPFiltersRef.current).some(mode => !isFilterAvailable('highpass', mode, currentSamplingRate))
     );
 
     const warning = !isDeviceConnected ? interruption : [
         !isSerial && (stall || streamWarning),
         bypassed && 'Sample rate too low for a selected filter. That filter is bypassed.',
+        isDeviceConnected && !ratePending && customIssue,
     ].filter(Boolean).join(' ');
     useEffect(() => {
         if (!warning) return;
@@ -2195,13 +2391,15 @@ const Connection: React.FC<ConnectionProps> = ({
                         onOpenChange={setIsEndTimePopoverOpen}
                     >
                     <PopoverAnchor asChild>
-                    <div className="flex flex-wrap justify-center items-center gap-2 min-w-0 lg:justify-start lg:justify-self-start">
+                    {/* Below lg it gets its own left-aligned row, apart from the tools.
+                        It stays on one line; the file name box shrinks instead. */}
+                    <div className="flex w-full flex-nowrap justify-start items-center gap-2 min-w-0 lg:w-auto lg:justify-self-start">
                         <span role="timer" aria-label="Recording duration"
-                            title={recordingMode === 'raw' ? 'Recording unfiltered signal' : undefined} className="flex items-center gap-2 text-sm font-medium tabular-nums px-1">
+                            title={recordingMode === 'raw' ? 'Recording unfiltered signal' : undefined} className="flex shrink-0 items-center gap-2 text-sm font-medium tabular-nums px-1">
                             <span className="h-2 w-2 rounded-full bg-red-500" />
                             {formatTime(recordingElapsedTime)}
                         </span>
-                        <div>
+                        <div className="shrink-0">
                                 <Tip label="Set recording end time">
                                 <PopoverTrigger asChild>
                                     <Button
@@ -2275,7 +2473,7 @@ const Connection: React.FC<ConnectionProps> = ({
                                             recordingNameRef.current = e.target.value;
                                         }}
                                         onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
-                                        className="h-9 w-36 rounded-lg"
+                                        className="h-9 w-24 min-w-16 shrink rounded-lg"
                                     />
                                 </TooltipTrigger>
                                 <TooltipContent>
@@ -2532,8 +2730,10 @@ const Connection: React.FC<ConnectionProps> = ({
                         </PopoverTrigger>
                         </Tip>
                         <PopoverContent className="w-50 p-4 mx-4 mb-2">
-                            <div className="thin-scrollbar flex flex-col gap-3 pr-2 max-h-80 overflow-y-auto">
-                                {customDesigner}
+                            {filterHeader}
+                            {/* Cross-fades the views and animates the popover to fit the one shown. */}
+                            <ViewSwitch active={customMode ? 1 : 0} views={[(
+                            <div key="built-in" className="thin-scrollbar flex flex-col gap-3 pr-2 max-h-80 overflow-y-auto">
                                 <div className="flex items-center pb-3 border-b border-border">
                                     {/* Filter Name */}
                                     <div className="text-sm font-semibold w-12"><ReplaceAll size={20} /></div>
@@ -2667,10 +2867,9 @@ const Connection: React.FC<ConnectionProps> = ({
                                                 HPF
                                             </Button>
                                         </div>
-                                        {customGroup(channelNames.map((_, i) => i), "All channels")}
                                     </div>
                                 </div>
-                                {filterRowsShown && <FilterRows version={filterRowsKey} render={() => (
+                                {filterRowsShown && <FilterRows version={filterRowsVersion} render={() => (
                                 <div className="flex flex-col space-y-2.5">
                                     {channelNames.map((filterName, index) => (
                                         <div key={filterName} className="flex items-center">
@@ -2807,13 +3006,13 @@ const Connection: React.FC<ConnectionProps> = ({
                                                         HPF
                                                     </Button>
                                                 </div>
-                                                {customGroup([index], `Channel ${index + 1}`)}
                                             </div>
                                         </div>
                                     ))}
                                 </div>
                                 )} />}
                             </div>
+                            ), customPanel]} />
                         </PopoverContent>
                     </Popover>
                 )}
@@ -2832,8 +3031,10 @@ const Connection: React.FC<ConnectionProps> = ({
                         </PopoverTrigger>
                         </Tip>
                         <PopoverContent className="w-50 p-4 mx-4 mb-2">
-                            <div className="thin-scrollbar flex flex-col gap-3 pr-2 max-h-80 overflow-y-auto">
-                                {customDesigner}
+                            {filterHeader}
+                            {/* Cross-fades the views and animates the popover to fit the one shown. */}
+                            <ViewSwitch active={customMode ? 1 : 0} views={[(
+                            <div key="built-in" className="thin-scrollbar flex flex-col gap-3 pr-2 max-h-80 overflow-y-auto">
                                 <div className="flex items-center pb-3 border-b border-border">
                                     {/* Filter Name */}
                                     <div className="text-sm font-semibold w-12"><ReplaceAll size={20} /></div>
@@ -2927,10 +3128,9 @@ const Connection: React.FC<ConnectionProps> = ({
                                                 HPF
                                             </Button>
                                         </div>
-                                        {customGroup(channelNames.map((_, i) => i), "All channels")}
                                     </div>
                                 </div>
-                                {filterRowsShown && <FilterRows version={filterRowsKey} render={() => (
+                                {filterRowsShown && <FilterRows version={filterRowsVersion} render={() => (
                                 <div className="flex flex-col space-y-2.5">
                                     {channelNames.map((filterName, index) => (
                                         <div key={filterName} className="flex items-center">
@@ -3029,13 +3229,13 @@ const Connection: React.FC<ConnectionProps> = ({
                                                         HPF
                                                     </Button>
                                                 </div>
-                                                {customGroup([index], `Channel ${index + 1}`)}
                                             </div>
                                         </div>
                                     ))}
                                 </div>
                                 )} />}
                             </div>
+                            ), customPanel]} />
                         </PopoverContent>
                     </Popover>
                 )}

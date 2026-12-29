@@ -10,48 +10,15 @@ import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { Label } from "./ui/label";
 import { Tip } from "./ui/tip";
+import { ResponseChart } from "./ResponseChart";
 import {
-    cutoffs, describe, designProblem, designSOS, frequencyResponse, functionName, generateArduino,
-    type FilterSpec, type Section,
+    cutoffs, describe, designProblem, designSOS, functionName, generateArduino,
+    type FilterSpec,
 } from "@/lib/butterworth";
 import { loadCustomSpec, loadGeneratorRate, saveCustomSpec, saveGeneratorRate } from "@/lib/customFilterStore";
 import { toast } from "@/lib/toast";
 
 const card = "rounded-xl border bg-card text-card-foreground";
-
-// Gain plot, 0 Hz to Nyquist, clamped to [-80, +5] dB.
-function ResponseChart({ sos, rate, spec }: { sos: Section[]; rate: number; spec: FilterSpec }) {
-    const W = 640, H = 220, L = 44, R = 12, T = 10, B = 30;
-    const MIN = -80, MAX = 5;
-    const nyquist = rate / 2;
-    const x = (hz: number) => L + (hz / nyquist) * (W - L - R);
-    const y = (db: number) => T + ((MAX - Math.min(MAX, Math.max(MIN, db))) / (MAX - MIN)) * (H - T - B);
-    const points = frequencyResponse(sos, rate, 400).map((p) => `${x(p.hz).toFixed(1)},${y(p.db).toFixed(1)}`).join(" ");
-    const edges = ([] as number[]).concat(cutoffs(spec));
-    const ticks = Array.from({ length: 6 }, (_, i) => (nyquist * i) / 5);
-    const fmt = (hz: number) => (hz >= 100 ? hz.toFixed(0) : +hz.toFixed(1)).toString();
-
-    return (
-        <svg viewBox={`0 0 ${W} ${H}`} className="h-full max-h-full w-full text-muted-foreground" role="img"
-            aria-label={`Gain of the ${describe(spec)} filter from 0 to ${nyquist} Hz`}>
-            {[0, -20, -40, -60, -80].map((db) => (
-                <g key={db}>
-                    <line x1={L} x2={W - R} y1={y(db)} y2={y(db)} stroke="currentColor" strokeOpacity={db === 0 ? 0.45 : 0.15} />
-                    <text x={L - 6} y={y(db) + 4} textAnchor="end" fontSize="11" fill="currentColor">{db}</text>
-                </g>
-            ))}
-            {ticks.map((hz) => (
-                <text key={hz} x={x(hz)} y={H - 10} textAnchor="middle" fontSize="11" fill="currentColor">{fmt(hz)}</text>
-            ))}
-            <text x={W - R} y={H - 10} textAnchor="end" fontSize="11" fill="currentColor" dy="-14">Hz</text>
-            <text x={L - 6} y={T - 1} textAnchor="end" fontSize="11" fill="currentColor" dy="-1">dB</text>
-            {edges.map((hz) => (
-                <line key={hz} x1={x(hz)} x2={x(hz)} y1={T} y2={H - B} stroke="currentColor" strokeDasharray="4 4" strokeOpacity={0.5} />
-            ))}
-            <polyline points={points} fill="none" stroke="hsl(var(--primary))" strokeWidth={2} strokeLinejoin="round" />
-        </svg>
-    );
-}
 
 export default function FilterGenerator() {
     use(browser("The filter design is stored in localStorage."));
@@ -130,7 +97,8 @@ export default function FilterGenerator() {
                         <section className={`${card} flex flex-col p-4 lg:min-h-0 lg:flex-1`} aria-label="Frequency response">
                             <h2 className="mb-2 text-sm font-medium">Frequency response</h2>
                             <div className="flex min-h-0 flex-1 items-center justify-center">
-                                {sos ? <ResponseChart sos={sos} rate={rate} spec={spec} /> :
+                                {sos ? <ResponseChart sos={sos} rate={rate} edges={([] as number[]).concat(cutoffs(spec))}
+                                    label={`Gain of the ${describe(spec)} filter from 0 to ${rate / 2} Hz`} /> :
                                     <p className="py-10 text-center text-sm text-muted-foreground">Fix the design to see its response.</p>}
                             </div>
                         </section>
