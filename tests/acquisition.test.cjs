@@ -21,11 +21,16 @@ function mount(storage = new Map(), connected = false, onError = assert.fail) {
         toast: { message: noop, error: onError, success: noop },
         canPlot: () => true }; // WebGL available (it isn't in this fake DOM)
     const modules = {};
-    for (const name of ['bandInfo.ts', 'bleRate.ts', 'bleNotifications.ts', 'filters.tsx', 'boards.ts']) {
+    for (const name of ['bandInfo.ts', 'bleRate.ts', 'bleNotifications.ts', 'boards.ts']) {
         const mod = modules['./' + name.split('.')[0]] = {};
         new Function('exports', 'localStorage', compile(readFileSync('src/components/' + name, 'utf8')))(mod, {
             getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v),
         });
+    }
+    // The built-in filters are designed by the Butterworth module; load both for real.
+    for (const name of ['butterworth', 'builtInFilters']) {
+        const mod = modules['@/lib/' + name] = {};
+        new Function('exports', 'require', compile(readFileSync(`src/lib/${name}.ts`, 'utf8')))(mod, id => modules[id]);
     }
     class Characteristic extends EventTarget {
         async startNotifications() {}

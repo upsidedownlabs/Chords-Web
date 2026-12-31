@@ -3,7 +3,7 @@ import { decodeImu, type ImuRow } from "./plotTiming";
 import React, { useState, useRef, useCallback, useEffect } from "react";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
-import { EXGFilter, Notch, HighPassFilter, isFilterAvailable } from './filters';
+import { EXGFilter, Notch, HighPassFilter, isFilterAvailable } from "@/lib/builtInFilters";
 import { SosFilter, designProblem, designSOS, MAX_ORDER, type FilterSpec } from '@/lib/butterworth';
 import { Switch } from './ui/switch';
 import { ViewSwitch } from './ui/view-switch';
