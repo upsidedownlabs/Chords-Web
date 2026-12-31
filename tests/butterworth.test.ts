@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
-    SosFilter, butterSOS, cutoffs, designProblem, designSOS, functionName, generateArduino, parseSpec,
+    SosFilter, butterSOS, cutoffs, designProblem, designSOS, exportProblem, functionName, generateArduino, parseSpec,
     type FilterSpec, type FilterType, type Section,
 } from '../src/lib/butterworth';
 
@@ -116,6 +116,42 @@ test('exported code keeps unity DC gain for high-order low-pass designs', () => 
         for (let i = 0; i < 5000; i++) out = filter.process(1);
         assert.ok(Math.abs(out - 1) < 1e-3, `order ${order}: DC gain ${out}`);
     }
+});
+
+// The generated .ino in 32-bit float, as an AVR board runs it: every step rounded.
+function floatDcGain(code: string, samples: number) {
+    const sections = exportedSections(code).map((row) => row.map(Math.fround));
+    const z1 = sections.map(() => 0), z2 = sections.map(() => 0);
+    let y = 0;
+    for (let n = 0; n < samples; n++) {
+        y = 1;
+        sections.forEach(([b0, b1, b2, , a1, a2], i) => {
+            const x = Math.fround(Math.fround(y - Math.fround(a1 * z1[i])) - Math.fround(a2 * z2[i]));
+            y = Math.fround(Math.fround(Math.fround(b0 * x) + Math.fround(b1 * z1[i])) + Math.fround(b2 * z2[i]));
+            z2[i] = z1[i];
+            z1[i] = x;
+        });
+    }
+    return y;
+}
+
+test('designs that fail in 32-bit float are refused for export', () => {
+    // Order 20 at 0.1 Hz: numerators near 1e-65 underflow in float, so the
+    // generated code outputs 0 although the 64-bit filter passes DC.
+    const tiny: FilterSpec = { type: 'lowpass', order: 20, freq: 0.1, width: 0 };
+    const tinySos = designSOS(tiny, 500)!;
+    assert.equal(floatDcGain(generateArduino(tiny, 500, tinySos, ''), 100_000), 0);
+    assert.match(exportProblem(tinySos, 500) ?? '', /32-bit float/);
+    // The same order at 30 Hz runs fine in float and exports.
+    const fine: FilterSpec = { type: 'lowpass', order: 20, freq: 30, width: 0 };
+    const fineSos = designSOS(fine, 500)!;
+    assert.ok(Math.abs(floatDcGain(generateArduino(fine, 500, fineSos, ''), 5_000) - 1) < 1e-2);
+    assert.equal(exportProblem(fineSos, 500), null);
+    // Common EEG/ECG choices stay exportable.
+    for (const [spec, rate] of [
+        [{ type: 'highpass', order: 4, freq: 0.5, width: 0 }, 500],
+        [{ type: 'bandstop', order: 2, freq: 50, width: 4 }, 250],
+    ] as [FilterSpec, number][]) assert.equal(exportProblem(designSOS(spec, rate)!, rate), null, spec.type);
 });
 
 test('function names avoid C++ keywords and Arduino entry points', () => {

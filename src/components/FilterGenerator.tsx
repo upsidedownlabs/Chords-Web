@@ -12,7 +12,7 @@ import { Label } from "./ui/label";
 import { Tip } from "./ui/tip";
 import { ResponseChart } from "./ResponseChart";
 import {
-    cutoffs, describe, designProblem, designSOS, functionName, generateArduino,
+    cutoffs, describe, designProblem, designSOS, exportProblem, functionName, generateArduino,
     type FilterSpec,
 } from "@/lib/butterworth";
 import { loadCustomSpec, loadGeneratorRate, saveCustomSpec, saveGeneratorRate } from "@/lib/customFilterStore";
@@ -33,10 +33,13 @@ export default function FilterGenerator() {
         saveCustomSpec(next);
     };
 
-    const problem = designProblem(spec, rate);
     const sos = useMemo(() => designSOS(spec, rate), [spec, rate]);
+    // A valid design can still fail in the Arduino's 32-bit float: no code then.
+    // Simulating it can take a moment for slow filters, so only when it changes.
+    const floatProblem = useMemo(() => (sos ? exportProblem(sos, rate) : null), [sos, rate]);
+    const problem = designProblem(spec, rate) ?? floatProblem;
     const fn = functionName(name, spec.type);
-    const code = sos ? generateArduino(spec, rate, sos, name) : "";
+    const code = sos && !floatProblem ? generateArduino(spec, rate, sos, name) : "";
 
     const copy = async () => {
         try {
@@ -112,12 +115,12 @@ export default function FilterGenerator() {
                             </span>
                             <div className="flex gap-2">
                                 <Tip label="Copy the code">
-                                    <Button size="sm" variant="outline" className="h-8" disabled={!sos} onClick={copy}>
+                                    <Button size="sm" variant="outline" className="h-8" disabled={!code} onClick={copy}>
                                         {copied ? <Check size={15} /> : <Copy size={15} />}<span className="ml-1.5">{copied ? "Copied" : "Copy"}</span>
                                     </Button>
                                 </Tip>
                                 <Tip label={`Download ${fn}.ino`}>
-                                    <Button size="sm" className="h-8" disabled={!sos} onClick={download}>
+                                    <Button size="sm" className="h-8" disabled={!code} onClick={download}>
                                         <Download size={15} /><span className="ml-1.5">Download</span>
                                     </Button>
                                 </Tip>

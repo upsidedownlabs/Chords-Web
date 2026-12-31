@@ -152,6 +152,11 @@ function customDesignProblem(spec: FilterSpec, rate: number): string | null {
 // The band-stop is a mains notch here, so it is called one.
 const CUSTOM_LABEL: Record<CustomType, string> = { highpass: "High-pass", lowpass: "Low-pass", bandstop: "Notch" };
 
+// Web Serial's read buffer. The default, 255 bytes, is ~30 ms of a 6-channel
+// 500 Hz board (8 KB/s): a short main-thread stall (GC, a render, a recording
+// write) fills it, the host stops taking USB data, and native-USB boards like
+// the UNO R4 drop a sample (a counter jump of 2). 64 KB rides out ~8 s.
+const SERIAL_BUFFER_SIZE = 64 * 1024;
 const CHANNEL_TAB_HEIGHT = 40; // px, the h-10 channel tabs
 const ALL_CHANNELS = -1; // custom panel tab that edits every channel at once
 // A channel tab's filter values each sit in a pill tinted with the text colour
@@ -206,6 +211,14 @@ function SpecInput({ value, onChange, onLimit, disabled, label, round = wholeNum
     max?: number;
 }) {
     const [draft, setDraft] = useState(String(value));
+    // Follow a value changed from outside (a reset, the All tab, another view):
+    // show it unless the text already means it, so typing in progress ("1.")
+    // isn't overwritten. Adjusted during render, React's pattern for this.
+    const [shown, setShown] = useState(value);
+    if (value !== shown) {
+        setShown(value);
+        if (Number(draft) !== value) setDraft(String(value));
+    }
     const high = Math.max(min, max);
     const decimals = round !== wholeNumber;
     const commit = (next: number) => {
@@ -384,6 +397,28 @@ const Connection: React.FC<ConnectionProps> = ({
         return () => observer.disconnect();
     }, []);
     const [isFilterPopoverOpen, setIsFilterPopoverOpen] = useState(false);
+    // The Filter popover stays mounted while closed (forceMount), so Radix's own
+    // focus moves (into the panel on mount, back to the trigger on unmount) never
+    // run. Do them on open/close instead. No trap: the popover is non-modal. Only
+    // one of the two Filter popovers is rendered at a time, so one pair of refs.
+    const filterTriggerRef = useRef<HTMLButtonElement>(null);
+    const filterContentRef = useRef<HTMLDivElement>(null);
+    const filterWasOpenRef = useRef(false);
+    useEffect(() => {
+        const content = filterContentRef.current;
+        if (isFilterPopoverOpen) {
+            // After the panel is shown (it's display:none until the state flips).
+            const frame = requestAnimationFrame(() => content?.focus({ preventScroll: true }));
+            filterWasOpenRef.current = true;
+            return () => cancelAnimationFrame(frame);
+        }
+        if (!filterWasOpenRef.current) return; // first render: leave focus alone
+        filterWasOpenRef.current = false;
+        // Closed with focus inside (Escape), or lost to <body> as the panel hid: back
+        // to the trigger. A click elsewhere keeps focus where it went.
+        const active = document.activeElement;
+        if (!active || active === document.body || content?.contains(active)) filterTriggerRef.current?.focus();
+    }, [isFilterPopoverOpen]);
     const [manuallySelected, setManuallySelected] = useState(false); // New state to track manual selection
 
     // Data States
@@ -990,7 +1025,7 @@ const Connection: React.FC<ConnectionProps> = ({
                 const board = BoardsList.find((b) => b.field_pid === usbProductId);
                 baudRate = board?.baud_Rate ?? 230400;
                 serialTimeout = board?.serial_timeout ?? 2000;
-                await port.open({ baudRate });
+                await port.open({ baudRate, bufferSize: SERIAL_BUFFER_SIZE });
                 setIsLoading(true);
             } else {
                 setIsLoading(true);
@@ -1004,7 +1039,7 @@ const Connection: React.FC<ConnectionProps> = ({
                 baudRate = savedDevice?.baudRate || pidBoard?.baud_Rate || 230400;
                 serialTimeout = savedDevice?.serialTimeout || pidBoard?.serial_timeout || 2000;
 
-                await port.open({ baudRate });
+                await port.open({ baudRate, bufferSize: SERIAL_BUFFER_SIZE });
             }
 
             portRef.current = port; // Own the port before acquiring either lock.
@@ -3115,6 +3150,7 @@ const Connection: React.FC<ConnectionProps> = ({
                         <Tip label="Filters">
                         <PopoverTrigger asChild>
                             <Button
+                                ref={filterTriggerRef}
                                 aria-label="Filter" className="flex items-center gap-1 justify-center px-3 py-2 select-none min-w-10 whitespace-nowrap rounded-lg"
                                 disabled={isPauseState || isRecordingRef.current}
                             >
@@ -3123,7 +3159,7 @@ const Connection: React.FC<ConnectionProps> = ({
                             </Button>
                         </PopoverTrigger>
                         </Tip>
-                        <PopoverContent forceMount className="w-50 p-4 mx-4 mb-2 data-[state=closed]:hidden">
+                        <PopoverContent ref={filterContentRef} tabIndex={-1} forceMount className="w-50 p-4 mx-4 mb-2 outline-none data-[state=closed]:hidden">
                             {filterHeader}
                             {/* Cross-fades the views and animates the popover to fit the one shown. */}
                             <ViewSwitch active={customMode ? 1 : 0} views={[(
@@ -3416,6 +3452,7 @@ const Connection: React.FC<ConnectionProps> = ({
                         <Tip label="Filters">
                         <PopoverTrigger asChild>
                             <Button
+                                ref={filterTriggerRef}
                                 aria-label="Filter" className="flex items-center gap-1 justify-center px-3 py-2 select-none min-w-10 whitespace-nowrap rounded-lg"
                                 disabled={!isDisplay || isRecordingRef.current}
                             >
@@ -3424,7 +3461,7 @@ const Connection: React.FC<ConnectionProps> = ({
                             </Button>
                         </PopoverTrigger>
                         </Tip>
-                        <PopoverContent forceMount className="w-50 p-4 mx-4 mb-2 data-[state=closed]:hidden">
+                        <PopoverContent ref={filterContentRef} tabIndex={-1} forceMount className="w-50 p-4 mx-4 mb-2 outline-none data-[state=closed]:hidden">
                             {filterHeader}
                             {/* Cross-fades the views and animates the popover to fit the one shown. */}
                             <ViewSwitch active={customMode ? 1 : 0} views={[(

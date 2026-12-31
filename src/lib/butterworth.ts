@@ -397,6 +397,60 @@ export function functionName(name: string, type: FilterType) {
     return /^[0-9]/.test(cleaned) || RESERVED.has(cleaned) ? `_${cleaned}` : cleaned;
 }
 
+// The generated code runs in 32-bit float (AVR boards have no 64-bit double).
+// Some valid designs don't survive that: an order-20 low-pass at 0.1 Hz and
+// 500 Hz has numerators near 1e-65, so the outputs underflow to 0, and poles
+// very close to 1 lose too much precision. The JavaScript filter (64-bit) is
+// fine, so check the export on its own: run the code's exact steps (printed
+// coefficients, Direct Form II) in float32 and in float64 on a tone where the
+// filter passes most, and compare once it has settled.
+const EXPORT_TOLERANCE = 0.01; // relative RMS error
+function runExport(sos: Section[], input: (n: number) => number, samples: number, single: boolean): Float64Array {
+    const r = single ? Math.fround : (x: number) => x;
+    const coeffs = sos.map(([b0, b1, b2, , a1, a2]) => [b0, b1, b2, a1, a2].map((c) => r(Number(coefficient(c)))));
+    const z1 = new Float64Array(sos.length), z2 = new Float64Array(sos.length);
+    const out = new Float64Array(samples);
+    for (let n = 0; n < samples; n++) {
+        let y = r(input(n));
+        for (let i = 0; i < coeffs.length; i++) {
+            const [b0, b1, b2, a1, a2] = coeffs[i];
+            const x = r(r(y - r(a1 * z1[i])) - r(a2 * z2[i]));
+            y = r(r(r(b0 * x) + r(b1 * z1[i])) + r(b2 * z2[i]));
+            z2[i] = z1[i];
+            z1[i] = x;
+        }
+        out[n] = y;
+    }
+    return out;
+}
+
+/** Why the generated float code wouldn't match this design, or null. */
+export function exportProblem(sos: Section[], rate: number): string | null {
+    // Slowest pole sets how long the filter takes to settle.
+    let radius = 0;
+    for (const [, , , , a1, a2] of sos) {
+        const disc = a1 * a1 - 4 * a2;
+        radius = Math.max(radius, disc < 0 ? Math.sqrt(a2) : Math.max(Math.abs((-a1 + Math.sqrt(disc)) / 2), Math.abs((-a1 - Math.sqrt(disc)) / 2)));
+    }
+    if (!(radius < 1)) return "This design is unstable and can't be exported.";
+    const settle = radius > 0 ? -1 / Math.log(radius) : 1;
+    const samples = Math.min(300_000, Math.max(2_000, Math.ceil(30 * settle) + 1_000));
+    // A tone at the frequency the filter passes best (0 Hz is a constant).
+    const peak = frequencyResponse(sos, rate, 512).reduce((best, p) => (p.db > best.db ? p : best));
+    const input = (n: number) => Math.cos((2 * Math.PI * peak.hz * n) / rate);
+    const exact = runExport(sos, input, samples, false);
+    const single = runExport(sos, input, samples, true);
+    const tail = Math.max(500, Math.floor(samples / 10));
+    let err = 0, ref = 0;
+    for (let n = samples - tail; n < samples; n++) {
+        if (!Number.isFinite(single[n])) return FLOAT_PROBLEM;
+        err += (single[n] - exact[n]) ** 2;
+        ref += exact[n] ** 2;
+    }
+    return ref > 0 && Math.sqrt(err / ref) <= EXPORT_TOLERANCE ? null : FLOAT_PROBLEM;
+}
+const FLOAT_PROBLEM = "The Arduino code works in 32-bit float, and this design loses too much precision there (its numbers get too small or too close together). Try a lower order, or a cutoff further from 0 Hz and Nyquist.";
+
 /** The .ino source filter_gen.py emits for this filter. */
 export function generateArduino(spec: FilterSpec, rate: number, sos: Section[], name: string): string {
     const freqs = cutoffs(spec);

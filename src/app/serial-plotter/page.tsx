@@ -184,7 +184,7 @@ const SerialPlotter = () => {
                 selectedPort = await (navigator as any).serial.requestPort();
             }
 
-            await selectedPort.open({ baudRate: baudRateref.current });
+            await selectedPort.open({ baudRate: baudRateref.current, bufferSize: 64 * 1024 }); // default 255 B overflows on short stalls
             setRawData("");
             setData([]);
             setPort(selectedPort);
