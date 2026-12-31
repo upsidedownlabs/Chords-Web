@@ -1,6 +1,6 @@
 "use client";
 
-import React, { use, useMemo, useState } from "react";
+import React, { use, useEffect, useMemo, useRef, useState } from "react";
 import { browser } from "react-dom";
 import Link from "next/link";
 import { Check, Copy, Download } from "lucide-react";
@@ -34,12 +34,47 @@ export default function FilterGenerator() {
     };
 
     const sos = useMemo(() => designSOS(spec, rate), [spec, rate]);
-    // A valid design can still fail in the Arduino's 32-bit float: no code then.
-    // Simulating it can take a moment for slow filters, so only when it changes.
-    const floatProblem = useMemo(() => (sos ? exportProblem(sos, rate) : null), [sos, rate]);
+    // A valid design can still fail in the Arduino's 32-bit float, and checking it
+    // simulates the code (up to ~1 s), so it runs in a worker. `checkKey` names
+    // the design being checked; an answer counts only for the current key, and
+    // there's no code until it arrives.
+    const checkKey = sos ? JSON.stringify([rate, sos]) : "";
+    const [check, setCheck] = useState<{ key: string; problem: string | null } | null>(null);
+    const workerRef = useRef<{ worker: Worker; busy: boolean } | null>(null);
+    useEffect(() => {
+        if (!sos) return;
+        const key = checkKey;
+        const done = (problem: string | null) => setCheck((current) => (current?.key === key ? current : { key, problem }));
+        let slot = workerRef.current;
+        // A check still running is for old settings: stop it rather than wait.
+        if (slot?.busy) { slot.worker.terminate(); slot = workerRef.current = null; }
+        if (!slot) {
+            try {
+                const worker = new Worker(new URL("../../workers/exportCheckWorker.ts", import.meta.url), { type: "module" });
+                slot = workerRef.current = { worker, busy: false };
+            } catch {
+                // No workers: check here, after this render has painted.
+                const timer = setTimeout(() => done(exportProblem(sos, rate)), 0);
+                return () => clearTimeout(timer);
+            }
+        }
+        const current = slot;
+        current.busy = true;
+        current.worker.onmessage = ({ data }: MessageEvent<{ id: string; problem: string | null }>) => {
+            current.busy = false;
+            if (data.id === key) done(data.problem);
+        };
+        current.worker.postMessage({ id: key, sos, rate });
+    }, [sos, rate, checkKey]);
+    useEffect(() => () => {
+        workerRef.current?.worker.terminate();
+        workerRef.current = null; // a remount (Strict Mode) must not post to a dead worker
+    }, []);
+    const checking = !!sos && check?.key !== checkKey;
+    const floatProblem = !checking && check ? check.problem : null;
     const problem = designProblem(spec, rate) ?? floatProblem;
     const fn = functionName(name, spec.type);
-    const code = sos && !floatProblem ? generateArduino(spec, rate, sos, name) : "";
+    const code = sos && !checking && !floatProblem ? generateArduino(spec, rate, sos, name) : "";
 
     const copy = async () => {
         try {
@@ -128,7 +163,7 @@ export default function FilterGenerator() {
                         </div>
                         {/* Wraps long lines; scrolls only for very high orders that can't fit. */}
                         <pre className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-all p-4 font-mono text-xs leading-relaxed">
-                            {code || "// Fix the design to generate code"}
+                            {code || (checking ? "// Checking the design runs correctly in 32-bit float…" : "// Fix the design to generate code")}
                         </pre>
                     </section>
                 </div>

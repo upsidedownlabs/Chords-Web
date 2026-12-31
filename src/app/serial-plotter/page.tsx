@@ -175,7 +175,9 @@ const SerialPlotter = () => {
     };
 
     const connectToSerial = useCallback(async () => {
-        if (!canPlot()) return; // no WebGL: nothing could be plotted, so don't connect
+        // No WebGL: the plotter can't draw, so don't connect for it. Monitor only
+        // (text and Send, no canvas) works without WebGL.
+        if (viewMode !== "monitor" && !canPlot()) return;
         try {
             const ports = await (navigator as any).serial.getPorts();
             let selectedPort = ports.length > 0 ? ports[0] : null;
@@ -200,7 +202,7 @@ const SerialPlotter = () => {
         } catch (err) {
             console.warn("Error connecting to serial:", err);
         }
-    }, [baudRateref.current, setPort, setIsConnected, setRawData, wglpRef, linesRef]);
+    }, [baudRateref.current, setPort, setIsConnected, setRawData, wglpRef, linesRef, viewMode]);
 
     const readSerialData = async (serialPort: SerialPort) => {
         const READ_TIMEOUT = 5000;

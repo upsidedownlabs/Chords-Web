@@ -308,7 +308,10 @@ export function parseSpec(value: unknown): FilterSpec | null {
     if (!value || typeof value !== 'object') return null;
     const v = value as Record<string, unknown>;
     const type = FILTER_TYPES.find(t => t === v.type);
-    const [order, freq, width] = [v.order, v.freq, v.width].map(Number);
+    // Number(null), Number("") and Number(false) are 0, which would pass as a value:
+    // only real numbers and non-blank numeric strings count.
+    const num = (x: unknown) => typeof x === 'number' ? x : typeof x === 'string' && x.trim() !== '' ? Number(x) : NaN;
+    const [order, freq, width] = [v.order, v.freq, v.width].map(num);
     if (!type || ![order, freq, width].every(Number.isFinite)) return null;
     return { type, order, freq, width };
 }
@@ -400,31 +403,97 @@ export function functionName(name: string, type: FilterType) {
 // The generated code runs in 32-bit float (AVR boards have no 64-bit double).
 // Some valid designs don't survive that: an order-20 low-pass at 0.1 Hz and
 // 500 Hz has numerators near 1e-65, so the outputs underflow to 0, and poles
-// very close to 1 lose too much precision. The JavaScript filter (64-bit) is
-// fine, so check the export on its own: run the code's exact steps (printed
-// coefficients, Direct Form II) in float32 and in float64 on a tone where the
-// filter passes most, and compare once it has settled.
-const EXPORT_TOLERANCE = 0.01; // relative RMS error
-function runExport(sos: Section[], input: (n: number) => number, samples: number, single: boolean): Float64Array {
-    const r = single ? Math.fround : (x: number) => x;
-    const coeffs = sos.map(([b0, b1, b2, , a1, a2]) => [b0, b1, b2, a1, a2].map((c) => r(Number(coefficient(c)))));
-    const z1 = new Float64Array(sos.length), z2 = new Float64Array(sos.length);
-    const out = new Float64Array(samples);
-    for (let n = 0; n < samples; n++) {
-        let y = r(input(n));
-        for (let i = 0; i < coeffs.length; i++) {
-            const [b0, b1, b2, a1, a2] = coeffs[i];
-            const x = r(r(y - r(a1 * z1[i])) - r(a2 * z2[i]));
-            y = r(r(r(b0 * x) + r(b1 * z1[i])) + r(b2 * z2[i]));
-            z2[i] = z1[i];
-            z1[i] = x;
-        }
-        out[n] = y;
+// very close to 1 lose too much precision (an order-20 high-pass at 0.1 Hz lets
+// a 0.05 Hz tone through at ~4 % instead of blocking it). The JavaScript filter
+// (64-bit) is fine, so check the export on its own: run the code's exact steps
+// (printed coefficients, Direct Form II) in float32 and float64 side by side,
+// on tones across the response: the peak, each -3 dB cutoff, a point in each
+// stopband and DC. The error is measured against the input, not the output, so
+// a stopband (output near 0) can't hide a large error.
+// Error RMS / input RMS. Float DF-II can't do much better near DC: even the
+// standard order-2 0.1 Hz high-pass at 250 SPS is off by ~1.7 % of the input
+// around its cutoff (what filter_gen.py users always got), so refusing at 3 %
+// keeps the common designs and stops the broken ones (order 20 at 0.1 Hz: 8 %).
+const EXPORT_TOLERANCE = 0.03;
+
+// |H| at one frequency.
+function gainAt(sos: Section[], rate: number, hz: number): number {
+    const w = 2 * Math.PI * hz / rate;
+    const z1 = C(Math.cos(w), -Math.sin(w));
+    const z2 = C(Math.cos(2 * w), -Math.sin(2 * w));
+    let h = C(1);
+    for (const [b0, b1, b2, a0, a1, a2] of sos) {
+        h = mul(h, div(add(add(C(b0), scale(z1, b1)), scale(z2, b2)), add(add(C(a0), scale(z1, a1)), scale(z2, a2))));
     }
-    return out;
+    return abs(h);
 }
 
-/** Why the generated float code wouldn't match this design, or null. */
+// Frequencies to test: peak, -3 dB crossings, a stopband point beyond each, DC.
+function testTones(sos: Section[], rate: number): number[] {
+    const nyquist = rate / 2;
+    const gain = (hz: number) => gainAt(sos, rate, hz);
+    // Log-spaced, so cutoffs near 0 Hz (0.1 Hz at 500 SPS) are resolved too.
+    const grid = Array.from({ length: 400 }, (_, i) => nyquist * 1e-5 * (0.999e5) ** (i / 399));
+    let best = 0;
+    grid.forEach((hz, i) => { if (gain(hz) > gain(grid[best])) best = i; });
+    // A narrow band (0.01 Hz wide) can fall between grid points: refine the peak
+    // between the best point's neighbours (golden-section search).
+    let lo = grid[Math.max(0, best - 1)], hi = grid[Math.min(grid.length - 1, best + 1)];
+    for (let i = 0; i < 80; i++) {
+        const m1 = hi - (hi - lo) * 0.618, m2 = lo + (hi - lo) * 0.618;
+        if (gain(m1) < gain(m2)) lo = m1; else hi = m2;
+    }
+    const peak = (lo + hi) / 2;
+    const points = [...grid, peak].sort((a, b) => a - b);
+    const half = gain(peak) * Math.SQRT1_2;
+    const tones = new Set<number>([peak, 0]);
+    for (let i = 1; i < points.length; i++) {
+        let a = points[i - 1], b = points[i];
+        const below = gain(a) < half;
+        if (below === gain(b) < half) continue;
+        for (let k = 0; k < 60; k++) { // pin the -3 dB crossing
+            const mid = (a + b) / 2;
+            if ((gain(mid) < half) === below) a = mid; else b = mid;
+        }
+        const cutoff = (a + b) / 2;
+        tones.add(cutoff);
+        tones.add(cutoff < peak ? cutoff / 2 : (cutoff + nyquist) / 2); // into the stopband
+    }
+    return [...tones];
+}
+
+// Float64 and float32 runs of the generated code on one tone; error RMS / input RMS.
+function exportError(coeffs: number[][], rate: number, hz: number, samples: number): number {
+    const f = Math.fround;
+    const k32 = coeffs.map((row) => row.map(f));
+    const n = coeffs.length;
+    const d1 = new Float64Array(n), d2 = new Float64Array(n), s1 = new Float64Array(n), s2 = new Float64Array(n);
+    // Measure over the end, covering at least one period of a slow tone.
+    const tail = Math.min(Math.floor(samples / 2), Math.max(500, Math.floor(samples / 10), hz > 0 ? Math.ceil(rate / hz) : 0));
+    let err = 0, power = 0;
+    for (let t = 0; t < samples; t++) {
+        const input = Math.cos((2 * Math.PI * hz * t) / rate);
+        let yd = input, ys = f(input);
+        for (let i = 0; i < n; i++) {
+            const [b0, b1, b2, a1, a2] = coeffs[i];
+            const xd = yd - a1 * d1[i] - a2 * d2[i];
+            yd = b0 * xd + b1 * d1[i] + b2 * d2[i];
+            d2[i] = d1[i]; d1[i] = xd;
+            const [c0, c1, c2, e1, e2] = k32[i];
+            const xs = f(f(ys - f(e1 * s1[i])) - f(e2 * s2[i]));
+            ys = f(f(f(c0 * xs) + f(c1 * s1[i])) + f(c2 * s2[i]));
+            s2[i] = s1[i]; s1[i] = xs;
+        }
+        if (t >= samples - tail) {
+            if (!Number.isFinite(ys)) return Infinity;
+            err += (ys - yd) ** 2;
+            power += input * input;
+        }
+    }
+    return Math.sqrt(err / power);
+}
+
+/** Why the generated float code wouldn't match this design, or null. Can take ~1 s: run it off the main thread. */
 export function exportProblem(sos: Section[], rate: number): string | null {
     // Slowest pole sets how long the filter takes to settle.
     let radius = 0;
@@ -434,21 +503,21 @@ export function exportProblem(sos: Section[], rate: number): string | null {
     }
     if (!(radius < 1)) return "This design is unstable and can't be exported.";
     const settle = radius > 0 ? -1 / Math.log(radius) : 1;
-    const samples = Math.min(300_000, Math.max(2_000, Math.ceil(30 * settle) + 1_000));
-    // A tone at the frequency the filter passes best (0 Hz is a constant).
-    const peak = frequencyResponse(sos, rate, 512).reduce((best, p) => (p.db > best.db ? p : best));
-    const input = (n: number) => Math.cos((2 * Math.PI * peak.hz * n) / rate);
-    const exact = runExport(sos, input, samples, false);
-    const single = runExport(sos, input, samples, true);
-    const tail = Math.max(500, Math.floor(samples / 10));
-    let err = 0, ref = 0;
-    for (let n = samples - tail; n < samples; n++) {
-        if (!Number.isFinite(single[n])) return FLOAT_PROBLEM;
-        err += (single[n] - exact[n]) ** 2;
-        ref += exact[n] ** 2;
+    // Poles this close to the unit circle (a very narrow band or a cutoff very near
+    // 0 Hz for the rate) are where float32 breaks down, and the filter takes too
+    // long to settle to verify: refuse rather than export unchecked code.
+    if (settle > MAX_SETTLE) return SLOW_PROBLEM;
+    // The values the code actually contains: coefficients as printed.
+    const coeffs = sos.map(([b0, b1, b2, , a1, a2]) => [b0, b1, b2, a1, a2].map((c) => Number(coefficient(c))));
+    for (const hz of testTones(sos, rate)) {
+        // Long enough to settle and to see a few periods of a slow tone.
+        const samples = Math.min(300_000, Math.max(2_000, Math.ceil(30 * settle) + 1_000, hz > 0 ? Math.ceil(3 * rate / hz) : 0));
+        if (!(exportError(coeffs, rate, hz, samples) <= EXPORT_TOLERANCE)) return FLOAT_PROBLEM;
     }
-    return ref > 0 && Math.sqrt(err / ref) <= EXPORT_TOLERANCE ? null : FLOAT_PROBLEM;
+    return null;
 }
+const MAX_SETTLE = 20_000; // samples per time constant (0.1 Hz order 2 at 250 SPS: ~570)
+const SLOW_PROBLEM = "This design is too narrow (or its cutoff too close to 0 Hz for this rate) to run reliably in the Arduino's 32-bit float. Try a lower order, a wider band, or a lower sampling rate.";
 const FLOAT_PROBLEM = "The Arduino code works in 32-bit float, and this design loses too much precision there (its numbers get too small or too close together). Try a lower order, or a cutoff further from 0 Hz and Nyquist.";
 
 /** The .ino source filter_gen.py emits for this filter. */

@@ -83,6 +83,10 @@ test('parses stored specs and rejects junk', () => {
     assert.equal(parseSpec({ type: 'notch', order: 2, freq: 50, width: 4 }), null);
     assert.equal(parseSpec({ type: 'lowpass', order: 'x', freq: 50, width: 4 }), null);
     assert.equal(parseSpec(null), null);
+    // A cleared field is saved as NaN, which JSON writes as null: not 0.
+    assert.equal(parseSpec(JSON.parse(JSON.stringify({ type: 'lowpass', order: 2, freq: NaN, width: 0 }))), null);
+    assert.equal(parseSpec({ type: 'lowpass', order: 2, freq: '', width: 0 }), null);
+    assert.equal(parseSpec({ type: 'lowpass', order: false, freq: 30, width: 0 }), null);
 });
 
 test('generates filter_gen.py-style Arduino code', () => {
@@ -149,9 +153,22 @@ test('designs that fail in 32-bit float are refused for export', () => {
     assert.equal(exportProblem(fineSos, 500), null);
     // Common EEG/ECG choices stay exportable.
     for (const [spec, rate] of [
+        [{ type: 'highpass', order: 2, freq: 0.1, width: 0 }, 250],
         [{ type: 'highpass', order: 4, freq: 0.5, width: 0 }, 500],
         [{ type: 'bandstop', order: 2, freq: 50, width: 4 }, 250],
-    ] as [FilterSpec, number][]) assert.equal(exportProblem(designSOS(spec, rate)!, rate), null, spec.type);
+        [{ type: 'lowpass', order: 12, freq: 30, width: 0 }, 500],
+    ] as [FilterSpec, number][]) assert.equal(exportProblem(designSOS(spec, rate)!, rate), null, `${spec.type} ${spec.freq}`);
+});
+
+test('the export check looks at the stopband and narrow bands, not just the peak', () => {
+    // Order-20 high-pass at 0.1 Hz: fine at its peak, but in float a 0.05 Hz tone
+    // leaks through at ~4 % instead of being blocked.
+    const leaky: FilterSpec = { type: 'highpass', order: 20, freq: 0.1, width: 0 };
+    assert.match(exportProblem(designSOS(leaky, 500)!, 500) ?? '', /32-bit float/);
+    // A 0.01 Hz wide band falls between frequency grid points and settles far too
+    // slowly to verify: refused, not passed unchecked.
+    const narrow: FilterSpec = { type: 'bandpass', order: 20, freq: 50, width: 0.01 };
+    assert.match(exportProblem(designSOS(narrow, 500)!, 500) ?? '', /32-bit float/);
 });
 
 test('function names avoid C++ keywords and Arduino entry points', () => {
