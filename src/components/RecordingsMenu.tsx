@@ -83,9 +83,14 @@ export default function RecordingsMenu({ recording, list, width, download, remov
             reset(); setNotice(''); setBusy(false); setFailed(false); setFiles([]);
             if (open) setRevision(n => n + 1);
         }}>
-            <Tip label="Recordings">
+            {/* aria-disabled, not disabled: a disabled button gets no hover, so its
+                tooltip couldn't say why. The click is blocked while recording. */}
+            <Tip label={recording ? 'Stop recording to manage files' : 'Recordings'}>
             <PopoverTrigger asChild>
-                <Button className="rounded-lg px-3" disabled={recording} aria-label="Recordings">
+                <Button className="rounded-lg px-3 aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+                    aria-disabled={recording || undefined} aria-label="Recordings"
+                    aria-description={recording ? 'Stop recording to manage files' : undefined}
+                    onClick={(e) => { if (recording) e.preventDefault(); }}>
                     <FileArchive size={16} /><span className="hidden min-[1230px]:inline ml-1.5">Recordings</span>
                 </Button>
             </PopoverTrigger>

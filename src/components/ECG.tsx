@@ -8,7 +8,8 @@ import React, {
 } from "react";
 import { useTheme } from "next-themes";
 import { Heart } from "lucide-react";
-import { WebglPlot, ColorRGBA, WebglLine } from "webgl-plot";
+import { type WebglPlot, ColorRGBA, WebglLine } from "webgl-plot";
+import { createWebglPlot } from "@/lib/webgl";
 import { darkThemeColors, lightThemeColors } from "./Colors";
 import { SecondaryCounter } from "./secondaryCounter";
 import { captureLines, restoreLines, plotRate, type FrozenLines } from "./frozenPlot";
@@ -374,7 +375,8 @@ const ECG = forwardRef(
 
             plotCanvas.width = container.clientWidth;
             plotCanvas.height = container.clientHeight;
-            const wglp = new WebglPlot(plotCanvas);
+            const wglp = createWebglPlot(plotCanvas);
+            if (!wglp) return; // no WebGL (hardware acceleration off): reported, nothing drawn
             wglp.gScaleY = zoomRef.current;
             wglp.gOffsetY = 0;
             const line = new WebglLine(getLineColor(selectedChannel, undefined), N);

@@ -9,7 +9,8 @@ import React, {
     useImperativeHandle,
     forwardRef,
 } from "react";
-import { WebglPlot, ColorRGBA, WebglLine } from "webgl-plot";
+import { type WebglPlot, ColorRGBA, WebglLine } from "webgl-plot";
+import { createWebglPlot } from "@/lib/webgl";
 import { useTheme } from "next-themes";
 
 interface RepForgeProps {
@@ -206,7 +207,8 @@ const RepForge = forwardRef(
 
         // Builds one channel's canvas/plot/lines. Used both for a full
         // rebuild and to add a single newly-selected channel.
-        const buildChannelEntry = useCallback((channelNumber: number, container: HTMLDivElement, channelCount: number): ChannelEntry => {
+        // Null when WebGL is unavailable (reported once); that channel isn't drawn.
+        const buildChannelEntry = useCallback((channelNumber: number, container: HTMLDivElement, channelCount: number): ChannelEntry | null => {
             const canvasWrapper = document.createElement("div");
             canvasWrapper.className = "canvas-container relative flex-[1_1_0%]";
 
@@ -223,7 +225,8 @@ const RepForge = forwardRef(
             canvasWrapper.appendChild(badge);
             canvasWrapper.appendChild(canvas);
 
-            const wglp = new WebglPlot(canvas);
+            const wglp = createWebglPlot(canvas);
+            if (!wglp) return null;
             wglp.gScaleY = zoomRef.current;
 
             const color1 = new ColorRGBA(1, 0, 0, 1); // Raw EMG
@@ -284,6 +287,7 @@ const RepForge = forwardRef(
 
             channels.forEach((channelNumber, index) => {
                 const entry = buildChannelEntry(channelNumber, container, channels.length);
+                if (!entry) return;
                 container.appendChild(entry.wrapper);
                 channelEntriesRef.current.set(channelNumber, entry);
                 wglpRefs.current[index] = entry.wglp;
@@ -343,7 +347,8 @@ const RepForge = forwardRef(
 
             nextChannels.forEach((channelNumber) => {
                 if (!entries.has(channelNumber)) {
-                    entries.set(channelNumber, buildChannelEntry(channelNumber, container, nextChannels.length));
+                    const entry = buildChannelEntry(channelNumber, container, nextChannels.length);
+                    if (entry) entries.set(channelNumber, entry);
                 }
             });
 

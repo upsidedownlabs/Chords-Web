@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useState, useRef, useCallback } from "react";
-import { WebglPlot, WebglLine, ColorRGBA } from "webgl-plot";
+import { type WebglPlot, WebglLine, ColorRGBA } from "webgl-plot";
+import { canPlot, createWebglPlot } from "@/lib/webgl";
 import { Button } from "@/components/ui/button";
 import Navbar from "@/components/Navbar";
 import { toast } from "@/lib/toast";
@@ -79,7 +80,8 @@ const SerialPlotter = () => {
         canvas.width = canvas.clientWidth;
         canvas.height = canvas.clientHeight;
 
-        const wglp = new WebglPlot(canvas);
+        const wglp = createWebglPlot(canvas);
+        if (!wglp) return; // no WebGL (hardware acceleration off): reported, nothing drawn
         wglpRef.current = wglp;
         linesRef.current = [];
         sweepPositions.current = new Array(6).fill(0); // always reset sweep to left edge
@@ -173,6 +175,7 @@ const SerialPlotter = () => {
     };
 
     const connectToSerial = useCallback(async () => {
+        if (!canPlot()) return; // no WebGL: nothing could be plotted, so don't connect
         try {
             const ports = await (navigator as any).serial.getPorts();
             let selectedPort = ports.length > 0 ? ports[0] : null;

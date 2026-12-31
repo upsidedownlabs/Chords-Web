@@ -33,6 +33,7 @@ function mount(datastream = noop, accept = true, onPauseChange = noop) {
     };
     const mocks = { ...hooks, default: hooks, Notch: Filter, EXGFilter: Filter, HighPassFilter: Filter,
         useTheme: () => ({}), useRouter: noop, toast: { success: noop, message: noop, warning: noop, error: e => errors.push(e) },
+        canPlot: () => true, // WebGL available (not in this fake DOM)
         saveAs: (...args) => downloads.push(args) };
     class Worker {
         postMessage(msg) {

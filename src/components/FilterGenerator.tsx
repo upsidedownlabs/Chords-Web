@@ -67,7 +67,6 @@ export default function FilterGenerator() {
                     <p className="text-sm text-muted-foreground">
                         Butterworth IIR filters with Arduino code. Coefficients match
                         {" "}<code className="text-xs">scipy.signal.butter(..., output=&apos;sos&apos;)</code>, as in filter_gen.py.
-                        This design is also the <strong>Custom</strong> filter in the visualizer&apos;s Filter menu.
                     </p>
                 </div>
 
@@ -89,7 +88,8 @@ export default function FilterGenerator() {
                         {problem && <p role="alert" className="text-sm text-destructive">{problem}</p>}
                         <p className="border-t pt-3 text-xs text-muted-foreground">
                             To filter a live signal, open the <Link href="/stream" className="text-primary underline underline-offset-2">visualizer</Link>,
-                            then choose <strong>Custom</strong> in the Filter menu. It uses the device&apos;s own sampling rate.
+                            then switch on <strong>Custom</strong> in the Filter menu and set each channel&apos;s filters there.
+                            They are separate from this design and use the device&apos;s own sampling rate.
                         </p>
                     </section>
 

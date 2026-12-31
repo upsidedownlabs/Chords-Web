@@ -368,10 +368,22 @@ export function frequencyResponse(sos: Section[], rate: number, points = 256): {
 
 // -------------------------------------------------------------- Arduino code
 
-// filter_gen.py prints coefficients with "%.8f".
-function fixed8(x: number) {
-    return Object.is(x, -0) ? '-0.00000000' : x.toFixed(8);
+// filter_gen.py prints coefficients with "%.8f". That rounds the tiny gain
+// of high-order designs (e.g. order 12 low-pass at 30 Hz, 500 Hz) to zero, so
+// those get 9 significant digits in exponent form instead.
+function coefficient(x: number) {
+    if (Object.is(x, -0)) return '-0.00000000';
+    return x !== 0 && Math.abs(x) < 1e-4 ? x.toExponential(8) : x.toFixed(8);
 }
+
+// C++ keywords, and Arduino's own setup()/loop(), can't name the function.
+const RESERVED = new Set(('alignas alignof and and_eq asm auto bitand bitor bool break case catch char char8_t char16_t ' +
+    'char32_t class compl concept const consteval constexpr constinit const_cast continue co_await co_return co_yield ' +
+    'decltype default delete do double dynamic_cast else enum explicit export extern false float for friend goto if ' +
+    'inline int long mutable namespace new noexcept not not_eq nullptr operator or or_eq private protected public ' +
+    'register reinterpret_cast requires return short signed sizeof static static_assert static_cast struct switch ' +
+    'template this thread_local throw true try typedef typeid typename union unsigned using virtual void volatile ' +
+    'wchar_t while xor xor_eq setup loop main').split(' '));
 
 // Python's repr() of a float: 10 -> "10.0", 0.5 -> "0.5".
 function pyFloat(x: number) {
@@ -382,7 +394,7 @@ function pyFloat(x: number) {
 export function functionName(name: string, type: FilterType) {
     const cleaned = name.trim().replace(/[^A-Za-z0-9_]/g, '_');
     if (!cleaned) return type;
-    return /^[0-9]/.test(cleaned) ? `_${cleaned}` : cleaned;
+    return /^[0-9]/.test(cleaned) || RESERVED.has(cleaned) ? `_${cleaned}` : cleaned;
 }
 
 /** The .ino source filter_gen.py emits for this filter. */
@@ -398,8 +410,8 @@ export function generateArduino(spec: FilterSpec, rate: number, sos: Section[], 
     for (const [b0, b1, b2, , a1, a2] of sos) {
         out += '  {\n';
         out += '    static float z1, z2; // filter section state\n';
-        out += `    float x = output - ${fixed8(a1)}*z1 - ${fixed8(a2)}*z2;\n`;
-        out += `    output = ${fixed8(b0)}*x + ${fixed8(b1)}*z1 + ${fixed8(b2)}*z2;\n`;
+        out += `    float x = output - ${coefficient(a1)}*z1 - ${coefficient(a2)}*z2;\n`;
+        out += `    output = ${coefficient(b0)}*x + ${coefficient(b1)}*z1 + ${coefficient(b2)}*z2;\n`;
         out += '    z2 = z1;\n';
         out += '    z1 = x;\n';
         out += '  }\n';

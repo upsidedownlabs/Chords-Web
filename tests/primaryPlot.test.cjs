@@ -106,6 +106,8 @@ function mount(name, props, imports = {}) {
         'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'fragment' },
         'next-themes': { useTheme: () => ({ resolvedTheme: theme }) },
         'webgl-plot': { ...require('webgl-plot'), WebglPlot: Plot },
+        // Canvas builds plots through this helper (null without WebGL); use the fake.
+        '@/lib/webgl': { createWebglPlot: canvas => new Plot(canvas) },
         './Colors': load('src/components/Colors.ts', {}),
         './plotTiming': require('./plotTiming.cjs'),
         './bandTimeline': load('src/components/bandTimeline.ts', {}),

@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
     SosFilter, butterSOS, cutoffs, designProblem, designSOS, functionName, generateArduino, parseSpec,
-    type FilterSpec, type FilterType,
+    type FilterSpec, type FilterType, type Section,
 } from '../src/lib/butterworth';
 
 // Made with scipy.signal.butter(order, Wn, btype, output='sos', fs=rate).
@@ -48,10 +48,18 @@ test('live filter passes and rejects the expected frequencies', () => {
 });
 
 test('live filter recovers from non-finite input and state', () => {
-    const filter = new SosFilter(designSOS({ type: 'highpass', order: 2, freq: 1, width: 0 }, 250)!);
+    const make = () => new SosFilter(designSOS({ type: 'highpass', order: 2, freq: 1, width: 0 }, 250)!);
+    const filter = make();
     assert.equal(filter.process(NaN), 0);
-    assert.ok(Number.isFinite(filter.process(1e308 * 10 / 10)));
-    for (let i = 0; i < 10; i++) assert.ok(Number.isFinite(filter.process(1)));
+    // Two maximal inputs overflow the internal state; the filter resets and
+    // then behaves exactly like a fresh one.
+    filter.process(Number.MAX_VALUE);
+    assert.equal(filter.process(Number.MAX_VALUE), Number.MAX_VALUE);
+    const fresh = make();
+    for (let i = 0; i < 50; i++) {
+        const x = Math.sin(i / 3);
+        assert.equal(filter.process(x), fresh.process(x));
+    }
 });
 
 test('rejects designs outside 0 to Nyquist and bad orders', () => {
@@ -88,4 +96,31 @@ test('generates filter_gen.py-style Arduino code', () => {
     assert.match(code, /output = -?\d+\.\d{8}\*x/);
     assert.equal(functionName('', 'lowpass'), 'lowpass');
     assert.equal(functionName('2nd', 'lowpass'), '_2nd');
+});
+
+// Run the exported code's own coefficients, as an Arduino would.
+function exportedSections(code: string): number[][] {
+    const n = String.raw`(-?\d+(?:\.\d+)?(?:e[-+]?\d+)?)`;
+    const xs = [...code.matchAll(new RegExp(String.raw`x = output - ${n}\*z1 - ${n}\*z2;\s*output = ${n}\*x \+ ${n}\*z1 \+ ${n}\*z2;`, 'g'))];
+    return xs.map(m => [m[3], m[4], m[5], '1', m[1], m[2]].map(Number));
+}
+
+test('exported code keeps unity DC gain for high-order low-pass designs', () => {
+    for (const order of [4, 12, 20]) {
+        const spec: FilterSpec = { type: 'lowpass', order, freq: 30, width: 0 };
+        const sos = designSOS(spec, 500)!;
+        const exported = exportedSections(generateArduino(spec, 500, sos, ''));
+        assert.equal(exported.length, sos.length);
+        const filter = new SosFilter(exported as Section[]);
+        let out = 0;
+        for (let i = 0; i < 5000; i++) out = filter.process(1);
+        assert.ok(Math.abs(out - 1) < 1e-3, `order ${order}: DC gain ${out}`);
+    }
+});
+
+test('function names avoid C++ keywords and Arduino entry points', () => {
+    assert.equal(functionName('float', 'lowpass'), '_float');
+    assert.equal(functionName('loop', 'lowpass'), '_loop');
+    assert.equal(functionName('myFilter', 'lowpass'), 'myFilter');
+    assert.equal(functionName(' ', 'highpass'), 'highpass');
 });

@@ -7,7 +7,8 @@ import React, {
 } from "react";
 import { useTheme } from "next-themes";
 import { BitSelection } from "./DataPass";
-import { WebglPlot, ColorRGBA, WebglLine, WebglSquare } from "webgl-plot";
+import { type WebglPlot, ColorRGBA, WebglLine, WebglSquare } from "webgl-plot";
+import { createWebglPlot } from "@/lib/webgl";
 import { lightThemeColors, darkThemeColors, accelThemeColors } from "./Colors";
 
 import { BandTimeline, type BandPoint } from "./bandTimeline";
@@ -255,7 +256,8 @@ const Canvas = forwardRef(
             canvas.className = "w-full h-full block rounded-xl";
             container.appendChild(canvas);
 
-            const wglp = new WebglPlot(canvas);
+            const wglp = createWebglPlot(canvas);
+            if (!wglp) { container.replaceChildren(); return; } // no WebGL: already reported
             const motionPoints = paired ? Math.max(2, Math.round(bandMotionRate * timeBase)) : points;
             const palette = accelThemeColors[theme === "dark" ? "dark" : "light"];
             const lines = palette.map((hex) => {
@@ -301,7 +303,8 @@ const Canvas = forwardRef(
                 canvasWrapper.appendChild(canvas);
                 container.appendChild(canvasWrapper);
 
-                const wglp = new WebglPlot(canvas);
+                const wglp = createWebglPlot(canvas);
+                if (!wglp) return; // no WebGL (hardware acceleration off): reported, nothing drawn
                 wglp.gScaleY = Zoom;
                 const line = new WebglLine(getLineColor(channelNumber, theme), points);
                 const marker = new WebglSquare(line.color);

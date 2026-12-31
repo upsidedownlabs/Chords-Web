@@ -47,7 +47,8 @@ function mount(storage = new Map(), { serial, scheduleTimeout = setTimeout } = {
         useCallback: fn => fn, useEffect: fn => effects.push(fn), useReducer: () => [0, noop], useDeferredValue: value => value, memo: component => component };
     const mocks = { ...hooks, default: hooks, useTheme: () => ({}), useRouter: noop,
         Notch: Filter, EXGFilter: Filter, HighPassFilter: Filter, jsx: noop,
-        toast: { message: noop, error: e => errors.push(e) } };
+        toast: { message: noop, error: e => errors.push(e) },
+        canPlot: () => true }; // WebGL available (it isn't in this fake DOM)
     const data = new Characteristic();
     let counter = 0;
     function emit(n = 10) {

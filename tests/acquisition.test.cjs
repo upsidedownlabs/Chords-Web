@@ -18,7 +18,8 @@ function mount(storage = new Map(), connected = false, onError = assert.fail) {
     const hooks = { useState: v => [state++ === 0 ? connected : v, noop], useRef: current => ({ current }), useEffect: noop,
         useCallback: fn => fn, useReducer: () => [0, noop], useDeferredValue: value => value, memo: component => component };
     const mocks = { ...hooks, default: hooks, useTheme: () => ({}), useRouter: noop, jsx: noop, jsxs: noop,
-        toast: { message: noop, error: onError, success: noop } };
+        toast: { message: noop, error: onError, success: noop },
+        canPlot: () => true }; // WebGL available (it isn't in this fake DOM)
     const modules = {};
     for (const name of ['bandInfo.ts', 'bleRate.ts', 'bleNotifications.ts', 'filters.tsx', 'boards.ts']) {
         const mod = modules['./' + name.split('.')[0]] = {};

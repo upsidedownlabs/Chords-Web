@@ -4,7 +4,7 @@ import React, { useState, useRef, useCallback, useEffect } from "react";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { EXGFilter, Notch, HighPassFilter, isFilterAvailable } from './filters';
-import { SosFilter, designProblem, designSOS, FILTER_TYPE_LABEL, MAX_ORDER, type FilterSpec } from '@/lib/butterworth';
+import { SosFilter, designProblem, designSOS, MAX_ORDER, type FilterSpec } from '@/lib/butterworth';
 import { Switch } from './ui/switch';
 import { ViewSwitch } from './ui/view-switch';
 import { ResponseChart } from './ResponseChart';
@@ -23,8 +23,6 @@ import {
     CircleStop,
     CircleX,
     FilePenLine,
-    X,
-    Plus,
     Infinity,
     Pause,
     Play,
@@ -48,6 +46,7 @@ import {
     Wand2,
     Check,
     ChevronUp,
+    ChevronDown,
     Filter as FilterIcon
 } from "lucide-react";
 
@@ -55,6 +54,8 @@ import { BoardsList, boardProfile, sameUsbPort } from "./boards";
 import FirmwareUpdateDialog from "./FirmwareUpdateDialog";
 import RecordingsMenu, { type RecordingEntry } from "./RecordingsMenu";
 import { toast } from "@/lib/toast";
+import { canPlot } from "@/lib/webgl";
+import { Checkbox } from "@/components/ui/checkbox";
 import { saveAs } from "file-saver";
 import {
     Tooltip,
@@ -126,53 +127,164 @@ const MAX_RECORDING_MS = 24 * 60 * 60 * 1000; // recordings stop after 24 h at t
 let bleConnecting = false;
 let bleClosing: Promise<void> | null = null;
 
-// Custom mode runs a high-pass, a low-pass and a 50 Hz band-stop on each
-// channel, in that order. Only the cutoff (the band-stop's centre) is set in
-// the menu; the order and the band-stop's width are fixed.
+// Custom mode runs a high-pass, a low-pass and a notch (a 4 Hz wide band-stop,
+// 50 Hz by default) on each channel, in that order. The menu sets each one's
+// cutoff (the notch's centre) and order; the notch's width is fixed.
 type CustomType = "highpass" | "lowpass" | "bandstop";
 type CustomSlot = { spec: FilterSpec; on: boolean };
 type ChannelFilters = Record<CustomType, CustomSlot>;
 const CUSTOM_HINT = "For advanced users who know what they are doing. If you are not sure, leave this off and use the default filters.";
+// Why a custom filter is bypassed at this rate, or null. Valid settings can still
+// fail to give finite coefficients (e.g. a high-order band right at Nyquist),
+// which applyCustomFilter also bypasses. Cached: it runs for every channel on
+// every render, and the answer depends only on the design and rate.
+const customProblemCache = new Map<string, string | null>();
+function customDesignProblem(spec: FilterSpec, rate: number): string | null {
+    const key = `${spec.type}|${spec.order}|${spec.freq}|${spec.width}|${rate}`;
+    if (!customProblemCache.has(key)) {
+        if (customProblemCache.size > 500) customProblemCache.clear();
+        customProblemCache.set(key, designProblem(spec, rate)
+            ?? (designSOS(spec, rate) ? null : "its coefficients can't be computed for these settings. Try a lower order."));
+    }
+    return customProblemCache.get(key) ?? null;
+}
+
+// The band-stop is a mains notch here, so it is called one.
+const CUSTOM_LABEL: Record<CustomType, string> = { highpass: "High-pass", lowpass: "Low-pass", bandstop: "Notch" };
+
 const CHANNEL_TAB_HEIGHT = 40; // px, the h-10 channel tabs
+const ALL_CHANNELS = -1; // custom panel tab that edits every channel at once
+// A channel tab's filter values each sit in a pill tinted with the text colour
+// (the channel's colour on the selected tab, grey on the others). Its corners
+// are as round, for its height, as the default filter buttons' rounded-xl.
+const SUMMARY_PILL = "rounded-md bg-[color-mix(in_srgb,currentColor_14%,transparent)] px-1.5 py-px";
 const FILTER_ORDER: CustomType[] = ["highpass", "lowpass", "bandstop"];
-// Every channel starts with all three on; the user removes what they don't want.
+// Every channel starts with all three off, at these values; the user turns on what they want.
 const DEFAULT_CHANNEL_FILTERS: ChannelFilters = {
-    highpass: { spec: { type: "highpass", order: 2, freq: 0.1, width: 10 }, on: true },
-    lowpass: { spec: { type: "lowpass", order: 2, freq: 30, width: 10 }, on: true },
-    bandstop: { spec: { type: "bandstop", order: 2, freq: 50, width: 4 }, on: true },
+    highpass: { spec: { type: "highpass", order: 2, freq: 0.1, width: 10 }, on: false },
+    lowpass: { spec: { type: "lowpass", order: 2, freq: 30, width: 10 }, on: false },
+    bandstop: { spec: { type: "bandstop", order: 2, freq: 50, width: 4 }, on: false },
 };
 
 // A cutoff box that keeps what is typed ("0.", "") and passes on only usable
 // numbers. Leaving it with an unusable entry puts the last good value back.
 // Keeps the typed text while it is not a valid value yet; commits only valid
 // numbers, and shows the committed value again on blur.
-function SpecInput({ value, onChange, disabled, label, integer = false, max = Number.POSITIVE_INFINITY }: {
+// A number box that keeps its value inside [min, max]: typing past `max` stops at
+// `max`, and on leaving the box a value below `min` (or a fraction where a whole
+// number is needed) is pulled to the nearest allowed value. Empty or unreadable
+// text goes back to the last good value.
+// Rounding for the custom filter boxes. Whole numbers, except a high-pass below
+// 1 Hz, which keeps 1 decimal (0.1, 0.5 Hz are common for EEG/ECG).
+const wholeNumber = (x: number) => Math.round(x);
+const highPassValue = (x: number) => (x < 1 ? Math.round(x * 10) / 10 : Math.round(x));
+// One step up (dir 1) or down (-1) for the stepper buttons, wheel and arrow keys.
+const wholeStep = (x: number, dir: 1 | -1) => (dir > 0 ? Math.floor(x) + 1 : Math.ceil(x) - 1);
+// High-pass steps by 0.1 below 1 Hz, then by 1 Hz: 0.1, 0.2 … 0.9, 1, 2, 3,
+// landing on that grid.
+const highPassStep = (x: number, dir: 1 | -1) => {
+    const e = 1e-9;
+    const size = dir > 0 ? (x < 1 - e ? 0.1 : 1) : (x <= 1 + e ? 0.1 : 1);
+    return highPassValue(dir > 0 ? Math.floor(x / size + e) * size + size : Math.ceil(x / size - e) * size - size);
+};
+const WHEEL_STEP = 40; // px of scrolling per step, so a trackpad doesn't race
+
+// A number box that keeps its value inside [min, max]. Typing past `max` stops at
+// `max`; on leaving the box the value is rounded (`round`) and pulled up to `min`.
+// The ▲/▼ buttons, the mouse wheel over the box and the arrow keys step it
+// (`step`), stopping at the limits. Empty or unreadable text goes back to the
+// last good value. `onLimit` hears whenever a value is held at a limit.
+function SpecInput({ value, onChange, onLimit, disabled, label, round = wholeNumber, step = wholeStep, min = 1, max = Number.POSITIVE_INFINITY }: {
     value: number;
     onChange: (value: number) => void;
+    onLimit?: (side: "min" | "max", limit: number) => void;
     disabled?: boolean;
     label: string;
-    integer?: boolean;
+    round?: (value: number) => number;
+    step?: (value: number, dir: 1 | -1) => number;
+    min?: number;
     max?: number;
 }) {
     const [draft, setDraft] = useState(String(value));
+    const high = Math.max(min, max);
+    const decimals = round !== wholeNumber;
+    const commit = (next: number) => {
+        setDraft(String(next));
+        if (next !== value) onChange(next);
+    };
+    const stepBy = (dir: 1 | -1) => {
+        if (disabled) return;
+        const typed = Number(draft);
+        const next = step(draft !== "" && Number.isFinite(typed) ? typed : value, dir);
+        if (next > high) onLimit?.("max", high);
+        else if (next < min) onLimit?.("min", min);
+        commit(Math.min(high, Math.max(min, next)));
+    };
+    // The wheel needs a non-passive listener to stop the page scrolling; it is
+    // re-attached each render so it always steps from the current value.
+    const boxRef = useRef<HTMLDivElement>(null);
+    const wheelRef = useRef(0);
+    useEffect(() => {
+        const box = boxRef.current;
+        if (!box) return;
+        const onWheel = (e: WheelEvent) => {
+            if (disabled) return;
+            e.preventDefault();
+            wheelRef.current += e.deltaMode === 0 ? e.deltaY : Math.sign(e.deltaY) * WHEEL_STEP;
+            if (Math.abs(wheelRef.current) < WHEEL_STEP) return;
+            stepBy(wheelRef.current < 0 ? 1 : -1); // scroll up to increase
+            wheelRef.current = 0;
+        };
+        box.addEventListener("wheel", onWheel, { passive: false });
+        return () => box.removeEventListener("wheel", onWheel);
+    });
+    const arrow = "flex flex-1 items-center justify-center px-0.5 text-muted-foreground hover:bg-muted hover:text-foreground disabled:pointer-events-none";
     return (
-        <Input
-            type="number" inputMode={integer ? "numeric" : "decimal"}
-            min={integer ? 1 : 0} max={Number.isFinite(max) ? max : undefined} step={integer ? 1 : "any"}
-            value={draft}
-            disabled={disabled}
-            aria-label={label}
-            onChange={(e) => {
-                setDraft(e.target.value);
-                const next = Number(e.target.value);
-                if (e.target.value !== "" && Number.isFinite(next) && next > 0 && next <= max
-                    && (!integer || Number.isInteger(next))) onChange(next);
-            }}
-            onBlur={() => setDraft(String(value))}
-            onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
-            title={label}
-            className="h-8 w-full px-2 text-sm tabular-nums"
-        />
+        <div ref={boxRef} className="relative">
+            <Input
+                type="number" inputMode={decimals ? "decimal" : "numeric"}
+                min={min} max={Number.isFinite(high) ? high : undefined} step={decimals ? "any" : 1}
+                value={draft}
+                disabled={disabled}
+                aria-label={label}
+                onChange={(e) => {
+                    const next = Number(e.target.value);
+                    if (e.target.value === "" || !Number.isFinite(next)) return setDraft(e.target.value);
+                    if (next > high) { onLimit?.("max", high); return commit(high); } // can't go past the limit
+                    setDraft(e.target.value);
+                    // Applied as you type only once it's already rounded; the rest waits for blur.
+                    if (next >= min && round(next) === next) onChange(next);
+                }}
+                onBlur={() => {
+                    const next = Number(draft);
+                    if (draft === "" || !Number.isFinite(next)) return setDraft(String(value));
+                    const rounded = round(next);
+                    if (rounded < min) onLimit?.("min", min);
+                    else if (rounded > high) onLimit?.("max", high);
+                    commit(Math.min(high, Math.max(min, rounded)));
+                }}
+                onKeyDown={(e) => {
+                    if (e.key === "Enter") e.currentTarget.blur();
+                    else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+                        e.preventDefault(); // our steps, not the browser's
+                        stepBy(e.key === "ArrowUp" ? 1 : -1);
+                    }
+                }}
+                title={label}
+                // The browser's own spinner is hidden; the ▲/▼ buttons replace it.
+                className="h-8 w-full pl-2 pr-5 text-sm tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+            />
+            <div className="absolute inset-y-px right-px flex w-4 flex-col overflow-hidden rounded-r-[calc(var(--radius)-3px)]">
+                <button type="button" tabIndex={-1} disabled={disabled} aria-label={`Increase ${label}`}
+                    onMouseDown={(e) => e.preventDefault()} onClick={() => stepBy(1)} className={arrow}>
+                    <ChevronUp size={11} strokeWidth={2.5} />
+                </button>
+                <button type="button" tabIndex={-1} disabled={disabled} aria-label={`Decrease ${label}`}
+                    onMouseDown={(e) => e.preventDefault()} onClick={() => stepBy(-1)} className={arrow}>
+                    <ChevronDown size={11} strokeWidth={2.5} />
+                </button>
+            </div>
+        </div>
     );
 }
 
@@ -255,7 +367,22 @@ const Connection: React.FC<ConnectionProps> = ({
     // as they were) but skipped when filtering.
     const customModeRef = useRef(false);
     const [customTarget, setCustomTarget] = useState(0); // channel tab selected in custom mode
+    // Values the All tab shows for a filter the channels don't all share (greyed),
+    // last set there.
+    const [allFilters, setAllFilters] = useState<ChannelFilters>(DEFAULT_CHANNEL_FILTERS);
     const [channelTop, setChannelTop] = useState(0); // first channel tab in view
+    // How many 40 px tabs the channel list shows, measured from its column (the list
+    // is its height less a 0.5rem gap, rounded down to whole tabs).
+    const [listSlots, setListSlots] = useState(0);
+    const channelColumnRef = useCallback((column: HTMLDivElement | null) => {
+        if (!column) return;
+        const observer = new ResizeObserver(() => {
+            if (column.clientHeight === 0) return; // popover closed (hidden): keep the last count
+            setListSlots(Math.floor((column.clientHeight - 8 + 1) / CHANNEL_TAB_HEIGHT));
+        });
+        observer.observe(column);
+        return () => observer.disconnect();
+    }, []);
     const [isFilterPopoverOpen, setIsFilterPopoverOpen] = useState(false);
     const [manuallySelected, setManuallySelected] = useState(false); // New state to track manual selection
 
@@ -832,6 +959,7 @@ const Connection: React.FC<ConnectionProps> = ({
     // that was just flashed); used directly, without the port picker.
     const connectToDevice = async (knownPort?: SerialPort) => {
         if (!mountedRef.current || bleConnecting || bleClosing || bleRef.current) return;
+        if (!canPlot()) return; // no WebGL: nothing could be plotted, so don't connect
         try {
             activeConfigRef.current = null;
             if (portRef.current && portRef.current.readable) {
@@ -1314,13 +1442,37 @@ const Connection: React.FC<ConnectionProps> = ({
 
     async function connectBLE(): Promise<void> {
         if (!mountedRef.current || bleConnecting || bleClosing || isDeviceConnectedRef.current) return;
+        if (!canPlot()) return; // no WebGL: nothing could be plotted, so don't connect
         bleConnecting = true;
         let stream: BleNotifications | null = null;
         try {
             setIsfftLoading(true);
             const nav = navigator as any;
             if (!nav.bluetooth?.requestDevice) {
-                toast.error("Web Bluetooth is unavailable. Open this page over HTTPS, check your browser’s Bluetooth settings, or use USB serial.");
+                // Where Web Bluetooth isn't on by default (e.g. Chrome on Linux) it sits
+                // behind a flag. The flag's address is a link; Chrome may refuse to open
+                // chrome:// pages from a website, so a click also copies it.
+                if (window.isSecureContext) {
+                    const flag = "chrome://flags/#enable-web-bluetooth";
+                    toast.error("Web Bluetooth is off in this browser.", {
+                        description: (
+                            <span>
+                                Turn it on: open{" "}
+                                <a href={flag} target="_blank" rel="noreferrer" className="break-all font-medium underline underline-offset-2"
+                                    onClick={() => {
+                                        navigator.clipboard?.writeText(flag).then(
+                                            () => toast.success("Link copied. If it didn't open, paste it into the address bar."),
+                                            () => undefined);
+                                    }}>
+                                    {flag}
+                                </a>
+                                , set &quot;Web Bluetooth&quot; to Enabled, then click Relaunch. Or use USB serial.
+                            </span>
+                        ),
+                    });
+                } else {
+                    toast.error("Web Bluetooth is unavailable. Open this page over HTTPS, check your browser’s Bluetooth settings, or use USB serial.");
+                }
                 return;
             }
 
@@ -1714,8 +1866,8 @@ const Connection: React.FC<ConnectionProps> = ({
     const [, forceHPFUpdate] = React.useReducer((x) => x + 1, 0);
 
     // Custom Butterworth filters, used in custom mode in place of the built-in
-    // ones. Each channel has a high-pass, low-pass, band-pass and band-stop,
-    // each with its own settings and switch, run one after another.
+    // ones. Each channel has a high-pass, low-pass and notch, each with its
+    // own settings and on/off, run one after another.
     const [channelFilters, setChannelFiltersState] = useState<Readonly<Record<number, ChannelFilters>>>({});
     const channelFiltersRef = useRef(channelFilters);
     const setChannelFilters = (next: Readonly<Record<number, ChannelFilters>>) => {
@@ -1725,7 +1877,19 @@ const Connection: React.FC<ConnectionProps> = ({
     const filtersFor = (channel: number) => channelFilters[channel] ?? DEFAULT_CHANNEL_FILTERS;
     const setChannelFilter = (channel: number, type: CustomType, patch: Partial<CustomSlot>) => {
         const current = channelFiltersRef.current[channel] ?? DEFAULT_CHANNEL_FILTERS;
+        // Removed or added back: start from rest, without history from before.
+        if (patch.on !== undefined && patch.on !== current[type].on) delete customBankRef.current[channel]?.[type];
         setChannelFilters({ ...channelFiltersRef.current, [channel]: { ...current, [type]: { ...current[type], ...patch } } });
+    };
+    // The "All" tab: gives every channel the same filter of this type.
+    const setAllChannelsFilter = (channels: number, type: CustomType, slot: CustomSlot) => {
+        const next = { ...channelFiltersRef.current };
+        for (let channel = 0; channel < channels; channel++) {
+            const current = next[channel] ?? DEFAULT_CHANNEL_FILTERS;
+            if (slot.on !== current[type].on) delete customBankRef.current[channel]?.[type];
+            next[channel] = { ...current, [type]: slot };
+        }
+        setChannelFilters(next);
     };
     // Channels in custom mode: state for the menu, mirrored in a ref for the sample loop.
     const [customChannels, setCustomChannelsState] = useState<ReadonlySet<number>>(() => new Set());
@@ -2184,9 +2348,9 @@ const Connection: React.FC<ConnectionProps> = ({
     );
 
     // Custom mode: the built-in filters are switched off and each channel runs
-    // its own high-pass, low-pass, band-pass and band-stop, set from tabs here.
+    // its own high-pass, low-pass and notch, set from tabs here.
     const customProblemFor = (spec: FilterSpec) =>
-        currentSamplingRate > 0 ? designProblem(spec, currentSamplingRate) : null;
+        currentSamplingRate > 0 ? customDesignProblem(spec, currentSamplingRate) : null;
     const allChannels = channelNames.map((_, i) => i);
     const switchCustomMode = (on: boolean) => {
         if (on === customMode) return;
@@ -2194,7 +2358,7 @@ const Connection: React.FC<ConnectionProps> = ({
         // when custom mode is switched off again.
         customModeRef.current = on;
         if (on) {
-            // Each channel starts with all three filters on, or keeps its settings from earlier.
+            // Each channel starts with all three filters off, or keeps its settings from earlier.
             setChannelFilters(Object.fromEntries(allChannels.map((channel) =>
                 [channel, channelFiltersRef.current[channel] ?? DEFAULT_CHANNEL_FILTERS])));
             setCustomFilter(allChannels, true);
@@ -2203,7 +2367,6 @@ const Connection: React.FC<ConnectionProps> = ({
         }
         setCustomMode(on);
     };
-    const SHORT: Record<CustomType, string> = { highpass: "HP", lowpass: "LP", bandstop: "BS" };
     const slotProblem = (slot: CustomSlot) => slot.on ? customProblemFor(slot.spec) : null;
     // Problems go to the stream warning toast, naming the channel and filter.
     const customIssue = (() => {
@@ -2212,7 +2375,7 @@ const Connection: React.FC<ConnectionProps> = ({
             const filters = filtersFor(channel);
             for (const type of FILTER_ORDER) {
                 const problem = slotProblem(filters[type]);
-                if (problem) return `${name} ${FILTER_TYPE_LABEL[type].toLowerCase()} is bypassed: ${problem}`;
+                if (problem) return `${name} ${CUSTOM_LABEL[type].toLowerCase()} is bypassed: ${problem}`;
             }
             // Both still run, but together they block the whole signal.
             const { highpass, lowpass } = filters;
@@ -2222,13 +2385,111 @@ const Connection: React.FC<ConnectionProps> = ({
         }
         return null;
     })();
-    const customSummary = (channel: number) => {
-        const on = FILTER_ORDER.filter((type) => filtersFor(channel)[type].on);
-        return on.length ? on.map((type) => SHORT[type]).join(" · ") : "No filter";
+    // A channel's filters in numbers, each in a pill: high-pass – low-pass | notch,
+    // the notch struck through as it is cut out. `label` spells it out.
+    // Frequencies in the summary: at most 1 decimal.
+    const hz = (x: number) => String(+x.toFixed(1));
+    // The widest values possible at this rate (cutoffs stay below Nyquist): whole Hz,
+    // or a high-pass like "0.8" below 1 Hz. The high-pass and low-pass pills always
+    // take this width, so the column never moves as you type and the pills line up.
+    const nyquistDigits = currentSamplingRate > 0 ? String(Math.floor(currentSamplingRate / 2)).length : 3;
+    const widestLp = "8".repeat(nyquistDigits);
+    const widestHp = nyquistDigits >= 4 ? widestLp : "0.8";
+    // The notch is last in the tab, so it only reserves room for the longest notch
+    // of all channels (usually "50"): no blank space after it.
+    const widestNotch = channelNames.reduce((widest, _, i) => {
+        const { bandstop } = filtersFor(i);
+        const notch = hz(bandstop.spec.freq); // shown even when off (greyed)
+        return notch.length > widest.length ? notch : widest;
+    }, "");
+    // A pill at least as wide as `widest` (an unseen copy in the same cell), text centred.
+    const fixedPill = (text: string, widest: string, off?: boolean) => (
+        <span className={cn("inline-grid justify-items-center", SUMMARY_PILL, off && "opacity-40")}>
+            <span className="col-start-1 row-start-1">{text}</span>
+            <span aria-hidden className="invisible col-start-1 row-start-1">{widest}</span>
+        </span>
+    );
+    const summaryPills = (hp: string, lp: string, notch: string, on = { hp: true, lp: true, notch: true }) => (
+        <span className="inline-flex items-center gap-1 tabular-nums">
+            {fixedPill(hp, widestHp, !on.hp)}
+            <span className={cn(!on.hp && !on.lp && "opacity-40")}>–</span>
+            {fixedPill(lp, widestLp, !on.lp)}
+            <span aria-hidden className="mx-0.5 h-3 w-px bg-current opacity-30" />
+            {/* Struck through with one diagonal line, drawn over the digits. */}
+            <span className={cn(SUMMARY_PILL, !on.notch && "opacity-40")}>
+                <span className="relative inline-block px-px after:absolute after:inset-x-0 after:top-1/2 after:h-[1.5px] after:-translate-y-1/2 after:-rotate-[25deg] after:rounded-full after:bg-current">{notch}</span>
+            </span>
+        </span>
+    );
+    // Every filter stays in the summary; one that's turned off is greyed, not hidden.
+    const customSummary = (channel: number) => summaryOf(filtersFor(channel));
+    const summaryOf = ({ highpass, lowpass, bandstop }: ChannelFilters): { text: React.ReactNode; label: string } => {
+        const [hp, lp, notch] = [highpass, lowpass, bandstop].map((slot) => hz(slot.spec.freq));
+        const passes = highpass.on && lowpass.on ? `passes ${hp} to ${lp} Hz`
+            : highpass.on ? `passes above ${hp} Hz` : lowpass.on ? `passes below ${lp} Hz` : null;
+        const label = [passes, bandstop.on ? `notch at ${notch} Hz` : null].filter(Boolean).join(", ") || "No filter";
+        return { label, text: summaryPills(hp, lp, notch, { hp: highpass.on, lp: lowpass.on, notch: bandstop.on }) };
     };
-    const selected = Math.min(customTarget, Math.max(0, channelNames.length - 1));
-    const selectedName = channelNames[selected] ?? `CH${selected + 1}`;
-    const selectedFilters = filtersFor(selected);
+    // Tab -1 is "All", above the channels: an edit there sets every channel the same.
+    const showAll = channelNames.length > 1;
+    const selected = customTarget === ALL_CHANNELS && showAll
+        ? ALL_CHANNELS
+        : Math.min(Math.max(0, customTarget), Math.max(0, channelNames.length - 1));
+    const allSelected = selected === ALL_CHANNELS;
+    const tabOffset = showAll ? 1 : 0; // the All tab takes the first 40 px of the list
+    const selectedName = allSelected ? "All channels" : channelNames[selected] ?? `CH${selected + 1}`;
+    // All shows a filter as on when every channel has it on with the same cutoff
+    // and order, however that came about (set on All, or channel by channel).
+    // Otherwise it's greyed, at the value last set on All.
+    const allShown = Object.fromEntries(FILTER_ORDER.map((type) => {
+        const first = filtersFor(0)[type];
+        const shared = channelNames.every((_, i) => {
+            const own = filtersFor(i)[type];
+            return own.on && own.spec.freq === first.spec.freq && own.spec.order === first.spec.order;
+        });
+        return [type, shared ? first : { ...allFilters[type], on: false }];
+    })) as ChannelFilters;
+    const selectedFilters = allSelected ? allShown : filtersFor(selected);
+    const allSummary = summaryOf(allShown);
+    // Cutoff limits for the selected tab: inside 0 Hz to Nyquist (the notch's whole
+    // 4 Hz band too), and the high-pass kept below the low-pass when both are on.
+    const nyquist = currentSamplingRate > 0 ? currentSamplingRate / 2 : Number.POSITIVE_INFINITY;
+    // Limits are whole Hz like the values, except a high-pass below 1 Hz.
+    const topHz = Math.ceil(nyquist) - 1; // largest whole Hz below Nyquist
+    type Limits = { min: number; max: number; minWhy: string; maxWhy: string };
+    const cutoffLimits = (type: CustomType): Limits => {
+        const { highpass, lowpass, bandstop } = selectedFilters;
+        const belowNyquist = `must stay below half the sampling rate (${nyquist} Hz)`;
+        if (type === "highpass") {
+            const lp = lowpass.spec.freq;
+            const underLp = lowpass.on && lp < nyquist;
+            return {
+                min: 0.1, minWhy: "must be at least 0.1 Hz",
+                max: underLp ? (lp > 1 ? Math.ceil(lp) - 1 : highPassValue(lp - 0.1)) : topHz,
+                maxWhy: underLp ? `must stay below the low-pass (${hz(lp)} Hz)` : belowNyquist,
+            };
+        }
+        if (type === "lowpass") {
+            return {
+                min: highpass.on ? Math.floor(highpass.spec.freq) + 1 : 1,
+                minWhy: highpass.on ? `must stay above the high-pass (${hz(highpass.spec.freq)} Hz)` : "must be at least 1 Hz",
+                max: topHz, maxWhy: belowNyquist,
+            };
+        }
+        const half = bandstop.spec.width / 2;
+        const band = `needs its ${bandstop.spec.width} Hz band between 0 Hz and ${nyquist} Hz (half the sampling rate)`;
+        return { min: Math.floor(half) + 1, max: Math.ceil(nyquist - half) - 1, minWhy: band, maxWhy: band };
+    };
+    // A value held at its limit says why, in one toast that replaces the last one.
+    const limitWarning = (message: string) => toast.warning(message, { id: "custom-filter-limit", duration: 5000 });
+    const setSelectedFilter = (type: CustomType, patch: Partial<CustomSlot>) => {
+        if (allSelected) {
+            const slot = { ...selectedFilters[type], ...patch };
+            setAllFilters({ ...allFilters, [type]: slot });
+            setAllChannelsFilter(channelNames.length, type, slot);
+        }
+        else setChannelFilter(selected, type, patch);
+    };
     // The graph shows the selected channel's filters together, as they run.
     const graphSos = currentSamplingRate > 0
         ? FILTER_ORDER.flatMap((type) => {
@@ -2263,12 +2524,51 @@ const Connection: React.FC<ConnectionProps> = ({
 
     // Folder-style channel tabs open into one panel: a row per filter with its
     // cutoff and a remove/add button, and the selected channel's response below.
+    const channelTabs = showAll ? [ALL_CHANNELS, ...channelNames.keys()] : [...channelNames.keys()];
+    // A tab's name and its summary. The name column has one width for all tabs
+    // (it fits "CH16"), so the summaries line up.
+    const tabLabel = (i: number, active: boolean) => {
+        const summary = i === ALL_CHANNELS ? allSummary : customSummary(i);
+        // Each channel in its plot colour, as in the settings channel buttons.
+        const color = i === ALL_CHANNELS ? undefined : getCustomColor(i, activeTheme);
+        return (
+            <>
+                <span className={cn("min-w-10 text-sm font-semibold", active ? "text-foreground" : "text-foreground/75")}
+                    style={color ? { color } : undefined}>{i === ALL_CHANNELS ? "All" : channelNames[i]}</span>
+                <span title={summary.label} aria-label={summary.label}
+                    style={active && color ? { color } : undefined}
+                    className={cn("text-[11px] font-medium", active ? "text-foreground" : "text-muted-foreground")}>
+                    {summary.text}
+                </span>
+            </>
+        );
+    };
+    // Page dots for the channel list: a page is as many channels as fit below All.
+    const channelsInView = Math.max(1, listSlots - tabOffset);
+    const pageCount = listSlots > 0 ? Math.ceil(channelNames.length / channelsInView) : 1;
+    const lastTop = Math.max(0, channelNames.length - channelsInView); // furthest the list scrolls
+    const currentPage = channelTop >= lastTop ? pageCount - 1 : Math.floor(channelTop / channelsInView);
+    // The selected channel's plot colour, used for its tab, the panel outline, the
+    // checkboxes and the graph. All has none and uses the theme's colours.
+    const accent = allSelected ? undefined : getCustomColor(selected, activeTheme);
     const customPanel = (
-        <div className="flex w-[27rem] max-w-full">
+        <div className="flex max-w-full">
             {/* The channel list takes no height of its own: the panel's rows and graph set
                 it, and many channels scroll. It is 1 px wider so the selected tab opens into
-                the panel, sits above it, and keeps its scrollbar on the far (left) side. */}
-            <div className="relative w-36 shrink-0">
+                the panel and sits above it. */}
+            <div ref={channelColumnRef} className="relative shrink-0">
+            {/* Unseen copy of the tabs, 0 px tall, that sizes the column to its widest
+                tab, so no summary is cut and there's no spare space. */}
+            <div aria-hidden className="invisible h-0 overflow-hidden pl-3">
+                {channelTabs.map((i) => (
+                    <div key={i} className="flex gap-2 whitespace-nowrap px-[calc(0.5rem+1px)]">{tabLabel(i, true)}</div>
+                ))}
+                {/* The widest tab possible, so even "No filter" everywhere keeps the same width. */}
+                <div className="flex gap-2 whitespace-nowrap px-[calc(0.5rem+1px)]">
+                    <span className="min-w-10 text-sm font-semibold">CH16</span>
+                    <span className="text-[11px] font-medium">{summaryPills(widestHp, widestLp, widestNotch)}</span>
+                </div>
+            </div>
             <div role="tablist" aria-orientation="vertical" aria-label="Channels"
                 // Shows whole tabs only (its height rounds down to 40 px steps) and snaps to
                 // them. A selected tab scrolled out of view hands over to the nearest one in
@@ -2276,84 +2576,135 @@ const Connection: React.FC<ConnectionProps> = ({
                 ref={(list) => {
                     if (!list || list.dataset.placed) return;
                     list.dataset.placed = "1"; // once per mount: start with the selected tab on top
-                    list.scrollTop = selected * CHANNEL_TAB_HEIGHT;
+                    list.scrollTop = Math.max(0, selected) * CHANNEL_TAB_HEIGHT;
                 }}
                 onScroll={(e) => {
                     const list = e.currentTarget;
+                    // The All tab is pinned on top, so scrollTop counts channels only:
+                    // `top` is the first channel in view below it.
                     const top = Math.round(list.scrollTop / CHANNEL_TAB_HEIGHT);
-                    const last = top + Math.max(1, Math.floor((list.clientHeight + 1) / CHANNEL_TAB_HEIGHT)) - 1;
+                    const last = top + Math.max(1, Math.floor((list.clientHeight + 1) / CHANNEL_TAB_HEIGHT) - tabOffset) - 1;
                     setChannelTop(top);
+                    if (allSelected) return; // All never scrolls away
                     if (selected < top) setCustomTarget(top);
                     else if (selected > last) setCustomTarget(last);
                 }}
-                className="thin-scrollbar absolute -right-px bottom-2 left-0 top-0 z-10 flex h-[round(down,calc(100%_-_0.5rem),40px)] snap-y snap-mandatory flex-col overflow-y-auto overflow-x-hidden pl-2 [direction:rtl]">
-                {channelNames.map((name, i) => {
+                // No scrollbar: the page dots on its left show where you are.
+                className={cn("absolute -right-px bottom-2 left-3 top-0 z-10 flex h-[round(down,calc(100%_-_0.5rem),40px)] snap-y snap-mandatory flex-col overflow-y-auto overflow-x-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
+                    // Snap channels to just below the pinned All tab.
+                    showAll && "scroll-pt-10",
+                )}>
+                {channelTabs.map((i) => {
                     const active = i === selected;
+                    const color = i === ALL_CHANNELS ? undefined : getCustomColor(i, activeTheme);
                     return (
                         <button
-                            key={name}
+                            key={i === ALL_CHANNELS ? "all" : channelNames[i]}
                             type="button"
                             role="tab"
                             aria-selected={active}
                             onClick={() => setCustomTarget(i)}
+                            style={active && color ? { borderColor: color } : undefined}
                             className={cn(
                                 // 40 px tall, so the tabs keep the height they had. The 1 px of
                                 // padding on inactive tabs stands in for the active tab's left border.
-                                "flex h-10 shrink-0 snap-start items-center gap-2 whitespace-nowrap rounded-l-md text-left transition-colors [direction:ltr]",
+                                "flex h-10 shrink-0 snap-start items-center gap-2 whitespace-nowrap rounded-l-md text-left transition-colors",
+                                // All stays pinned on top; channels scroll under it.
+                                i === ALL_CHANNELS && "sticky top-0 z-10 bg-popover",
                                 active
                                     ? "border border-r-0 border-input bg-popover px-2"
-                                    : "mr-px px-[calc(0.5rem+1px)] text-muted-foreground hover:bg-muted hover:text-foreground",
+                                    : "mr-px px-[calc(0.5rem+1px)] hover:bg-muted",
                             )}
                         >
-                            <span className={cn("text-sm font-semibold", active ? "text-foreground" : "text-foreground/75")}>{name}</span>
-                            <span className={cn("min-w-0 truncate text-[11px] font-medium", active ? "text-green-700 dark:text-green-500" : "text-muted-foreground")}>
-                                {customSummary(i)}
-                            </span>
+                            {tabLabel(i, active)}
                         </button>
                     );
                 })}
             </div>
+            {pageCount > 1 && (
+                // One dot per page of channels; the filled one is in view. A dot scrolls to
+                // its page. A column down the list's left side, in the 12 px it leaves free.
+                <div className="absolute bottom-2 left-0 top-0 flex w-3 flex-col items-center justify-center gap-0.5">
+                    {Array.from({ length: pageCount }, (_, page) => (
+                        <button
+                            key={page}
+                            type="button"
+                            aria-label={`Channels page ${page + 1} of ${pageCount}`}
+                            aria-current={page === currentPage || undefined}
+                            onClick={(e) => e.currentTarget.parentElement?.parentElement
+                                ?.querySelector<HTMLElement>('[role="tablist"]')
+                                ?.scrollTo({ top: Math.min(page * channelsInView, lastTop) * CHANNEL_TAB_HEIGHT, behavior: "smooth" })}
+                            className="py-1"
+                        >
+                            <span className={cn("block h-1.5 w-1.5 rounded-full transition-colors",
+                                page === currentPage ? "bg-foreground" : "bg-muted-foreground/40 hover:bg-muted-foreground")} />
+                        </button>
+                    ))}
+                </div>
+            )}
             </div>
             <div role="tabpanel" aria-label={`${selectedName} custom filters`}
-                className={cn("flex min-w-0 flex-1 flex-col gap-2 rounded-md border border-input p-3", selected === channelTop && "rounded-tl-none")}>
-                {/* Name, cutoff, order, remove/add. Band-stop keeps its 4 Hz default width. */}
-                <div key={selected} className="grid grid-cols-[4.5rem_4.5rem_3.5rem_1.75rem] items-center gap-x-2 gap-y-2 animate-in fade-in-0 duration-150">
+                style={{
+                    borderColor: accent,
+                    // Tall enough for up to 8 tabs (plus the list's 0.5rem bottom gap), so the list
+                    // ends on a whole tab. Never taller than the tabs there are. The extra 1 px
+                    // covers display scaling, where the height comes out a hair short and the
+                    // list's round-down would drop the last tab.
+                    minHeight: `calc(${Math.min(8, channelTabs.length)} * ${CHANNEL_TAB_HEIGHT}px + 0.5rem + 1px)`,
+                }}
+                className={cn(
+                    "flex w-72 min-w-0 flex-col gap-2 rounded-md border border-input p-3",
+                    // Square corner where the selected tab joins the panel's top: All (always on
+                    // top) or, with no All tab, the first channel in view.
+                    (showAll ? allSelected : selected === channelTop) && "rounded-tl-none",
+                )}>
+                {/* On/off checkbox with the name, cutoff, order. The notch keeps its 4 Hz default width. */}
+                {/* Fills the panel's width exactly (the cutoff column takes the rest), so the rows
+                    and the graph below have the same width. */}
+                <div key={selected} className="grid grid-cols-[auto_minmax(0,1fr)_4rem] items-center gap-x-2 gap-y-2 animate-in fade-in-0 duration-150">
                     <span />
                     <span className="text-xs font-medium text-muted-foreground">Cutoff Hz</span>
                     <span className="text-xs font-medium text-muted-foreground">Order</span>
-                    <span />
                     {FILTER_ORDER.map((type) => {
                         const slot = selectedFilters[type];
-                        const name = `${selectedName} ${FILTER_TYPE_LABEL[type].toLowerCase()}`;
+                        const name = `${selectedName} ${CUSTOM_LABEL[type].toLowerCase()}`;
+                        const limits = cutoffLimits(type);
                         const set = (patch: Partial<FilterSpec>) =>
-                            setChannelFilter(selected, type, { spec: { ...slot.spec, ...patch } });
+                            setSelectedFilter(type, { spec: { ...slot.spec, ...patch } });
                         return (
-                            <div key={type} className={cn("contents [&>*]:transition-opacity", !slot.on && "[&>*:not(button)]:opacity-50")}>
-                                <span className="whitespace-nowrap text-xs font-semibold">{FILTER_TYPE_LABEL[type]}</span>
+                            <div key={type} className="contents">
+                                <label className="flex cursor-pointer items-center gap-2">
+                                    <Checkbox
+                                        checked={slot.on}
+                                        // In the channel's colour; the tick is the panel colour, which
+                                        // reads on both the darker light-theme and lighter dark-theme shades.
+                                        style={accent ? { borderColor: accent, ...(slot.on && { backgroundColor: accent, color: "hsl(var(--popover))" }) } : undefined}
+                                        onCheckedChange={(on) => setSelectedFilter(type, { on: on === true })}
+                                        aria-label={name}
+                                    />
+                                    <span className={cn("whitespace-nowrap text-xs font-semibold transition-opacity", !slot.on && "opacity-50")}>{CUSTOM_LABEL[type]}</span>
+                                </label>
                                 <SpecInput
                                     value={slot.spec.freq}
                                     onChange={(freq) => set({ freq })}
                                     disabled={!slot.on}
+                                    round={type === "highpass" ? highPassValue : wholeNumber}
+                                    step={type === "highpass" ? highPassStep : wholeStep}
+                                    min={limits.min}
+                                    max={limits.max}
+                                    onLimit={(side, limit) => limitWarning(
+                                        `${CUSTOM_LABEL[type]} ${side === "min" ? limits.minWhy : limits.maxWhy}, so it was set to ${limit} Hz.`)}
                                     label={`${name} ${type === "bandstop" ? "centre" : "cutoff"} (Hz)`}
                                 />
                                 <SpecInput
                                     value={slot.spec.order}
                                     onChange={(order) => set({ order })}
                                     disabled={!slot.on}
-                                    integer
                                     max={MAX_ORDER}
+                                    onLimit={(_, limit) => limitWarning(
+                                        `${CUSTOM_LABEL[type]} order must be a whole number from 1 to ${MAX_ORDER}, so it was set to ${limit}.`)}
                                     label={`${name} order (1–${MAX_ORDER})`}
                                 />
-                                <Button
-                                    variant="ghost"
-                                    size="sm"
-                                    className="h-7 w-7 p-0"
-                                    title={slot.on ? `Remove ${FILTER_TYPE_LABEL[type].toLowerCase()}` : `Add ${FILTER_TYPE_LABEL[type].toLowerCase()}`}
-                                    aria-label={`${slot.on ? "Remove" : "Add"} ${name}`}
-                                    onClick={() => setChannelFilter(selected, type, { on: !slot.on })}
-                                >
-                                    {slot.on ? <X size={15} /> : <Plus size={15} />}
-                                </Button>
                             </div>
                         );
                     })}
@@ -2361,6 +2712,7 @@ const Connection: React.FC<ConnectionProps> = ({
                 {currentSamplingRate > 0 && (
                     <ResponseChart
                         small
+                        color={accent}
                         sos={graphSos}
                         rate={currentSamplingRate}
                         edges={graphEdges}

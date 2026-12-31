@@ -1,5 +1,5 @@
-// The custom filter design, shared by the visualizer's Filter popover and the
-// filter generator page (same browser, any tab).
+// The filter generator page's last design and sampling rate, kept between
+// visits (same browser). The visualizer's custom filters are separate.
 import { DEFAULT_SPEC, parseSpec, type FilterSpec } from './butterworth';
 
 const SPEC_KEY = 'chords:customFilter';

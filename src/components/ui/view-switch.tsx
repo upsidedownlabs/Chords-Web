@@ -21,11 +21,16 @@ export function ViewSwitch({ active, views, className }: {
         if (!view) return;
         // Follow the shown view as its content changes too (rows mounting, a field appearing).
         // A hidden view measures 0 x 0; keep the last size until it shows again.
-        const measure = () => {
-            if (view.offsetWidth || view.offsetHeight) setSize({ width: view.offsetWidth, height: view.offsetHeight });
-        };
-        measure();
-        const observer = new ResizeObserver(measure);
+        // Exact (fractional) border-box size, rounded up: offsetWidth rounds to whole
+        // pixels and could clip the view's last fraction of a pixel, hiding a right
+        // or bottom border. The observer reports it on observe too, and transforms
+        // (the popover's open zoom) don't affect it.
+        const observer = new ResizeObserver(([entry]) => {
+            const box = entry.borderBoxSize?.[0];
+            const width = box ? box.inlineSize : view.offsetWidth;
+            const height = box ? box.blockSize : view.offsetHeight;
+            if (width || height) setSize({ width: Math.ceil(width), height: Math.ceil(height) });
+        });
         observer.observe(view);
         return () => observer.disconnect();
     }, [active]);
