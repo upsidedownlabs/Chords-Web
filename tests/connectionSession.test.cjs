@@ -46,7 +46,7 @@ function mount(storage = new Map(), { serial, scheduleTimeout = setTimeout } = {
     const hooks = { useState, useRef: current => ({ current }),
         useCallback: fn => fn, useEffect: fn => effects.push(fn), useReducer: () => [0, noop], useDeferredValue: value => value, memo: component => component };
     const mocks = { ...hooks, default: hooks, useTheme: () => ({}), useRouter: noop,
-        Notch: Filter, EXGFilter: Filter, HighPassFilter: Filter, jsx: noop,
+        Notch: Filter, EXGFilter: Filter, HighPassFilter: Filter, jsx: noop, jsxs: noop,
         toast: { message: noop, error: e => errors.push(e) },
         canPlot: () => true }; // WebGL available (it isn't in this fake DOM)
     const data = new Characteristic();
@@ -382,6 +382,20 @@ test('missing Web Bluetooth shows actionable guidance', async () => {
     delete nav.bluetooth;
     await ui.connectBLE();
     assert.match(errors[0], /Bluetooth.*HTTPS/i);
+});
+
+test('missing Web Bluetooth on an HTTPS page explains how to enable it', async () => {
+    const { ui, nav, errors } = mount();
+    delete nav.bluetooth;
+    const secure = Object.getOwnPropertyDescriptor(globalThis, 'isSecureContext');
+    Object.defineProperty(globalThis, 'isSecureContext', { value: true, configurable: true });
+    try {
+        await ui.connectBLE();
+    } finally {
+        if (secure) Object.defineProperty(globalThis, 'isSecureContext', secure);
+        else delete globalThis.isSecureContext;
+    }
+    assert.match(errors[0], /Web Bluetooth is off/);
 });
 
 test('a verified device cache restores the legacy plot rate before the first row', async () => {

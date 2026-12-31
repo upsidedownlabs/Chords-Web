@@ -1452,7 +1452,9 @@ const Connection: React.FC<ConnectionProps> = ({
                 // Where Web Bluetooth isn't on by default (e.g. Chrome on Linux) it sits
                 // behind a flag. The flag's address is a link; Chrome may refuse to open
                 // chrome:// pages from a website, so a click also copies it.
-                if (window.isSecureContext) {
+                // globalThis, not window: same object in the browser, and it also exists
+                // where there's no window (the tests run this code outside a browser).
+                if (globalThis.isSecureContext) {
                     const flag = "chrome://flags/#enable-web-bluetooth";
                     toast.error("Web Bluetooth is off in this browser.", {
                         description: (
