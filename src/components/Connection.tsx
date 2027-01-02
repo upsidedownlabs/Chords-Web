@@ -1009,13 +1009,17 @@ const Connection: React.FC<ConnectionProps> = ({
             let port: SerialPort | null = knownPort ?? null;
             const ports = await navigator.serial.getPorts();
 
+            // Reuse a remembered board only when it is the only one plugged in.
+            // With two or more, show the picker so the user chooses, instead of
+            // silently connecting to whichever the browser lists first.
             if (!port && savedPorts.length > 0) {
-                port = ports.find((p) => {
+                const known = ports.filter((p) => {
                     const info = p.getInfo();
                     return savedPorts.some(
                         (saved: SavedDevice) => sameUsbPort(saved, info)
                     );
-                }) || null;
+                });
+                port = known.length === 1 ? known[0] : null;
             }
 
             let baudRate;

@@ -180,7 +180,9 @@ const SerialPlotter = () => {
         if (viewMode !== "monitor" && !canPlot()) return;
         try {
             const ports = await (navigator as any).serial.getPorts();
-            let selectedPort = ports.length > 0 ? ports[0] : null;
+            // Auto-pick only when one permitted board is plugged in; with more,
+            // show the picker so the user chooses which board to open.
+            let selectedPort = ports.length === 1 ? ports[0] : null;
 
             if (!selectedPort) {
                 selectedPort = await (navigator as any).serial.requestPort();
