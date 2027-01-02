@@ -157,6 +157,10 @@ const CUSTOM_LABEL: Record<CustomType, string> = { highpass: "High-pass", lowpas
 // write) fills it, the host stops taking USB data, and native-USB boards like
 // the UNO R4 drop a sample (a counter jump of 2). 64 KB rides out ~8 s.
 const SERIAL_BUFFER_SIZE = 64 * 1024;
+// Mid-scale of an n-bit ADC. Samples are centred on it before filtering so the
+// EXG scale (2 / 2^bits) maps 0…2^bits-1 to -1…1 on every board, with or without
+// a high-pass running.
+const adcMid = (bits: number): number => 2 ** (bits - 1);
 const CHANNEL_TAB_HEIGHT = 40; // px, the h-10 channel tabs
 const ALL_CHANNELS = -1; // custom panel tab that edits every channel at once
 // A channel tab's filter values each sit in a pill tinted with the text colour
@@ -1384,12 +1388,14 @@ const Connection: React.FC<ConnectionProps> = ({
         for (let channel = 0; channel < config.maxChannels; channel++) {
             const sample = dataView.getUint16(1 + (channel * 2), false);
             raw?.push(sample);
-            // Match the 12-bit EXG bypass scale before DSP has a measured rate.
-            // Keep pre-filter device ADC counts independent of display scaling.
-            channelData.push(!samplingrateref.current ? sample / 2048 :
+            // Centre on mid-scale so the ADC range maps to -1…1 (before the rate is
+            // measured, the same -1…1 without DSP). Raw recordings keep ADC counts.
+            const mid = adcMid(detectedBitsRef.current);
+            const centred = sample - mid;
+            channelData.push(!samplingrateref.current ? centred / mid :
                 applyCustomFilter(channel, notchFiltersRef.current[channel].process(
                     EXGFiltersRef.current[channel].process(
-                        onehighRef.current[channel].process(sample, customModeRef.current ? 0 : appliedHPFiltersRef.current[channel] || 0),
+                        onehighRef.current[channel].process(centred, customModeRef.current ? 0 : appliedHPFiltersRef.current[channel] || 0),
                         customModeRef.current ? 0 : appliedEXGFiltersRef.current[channel] || 0
                     ),
                     customModeRef.current ? 0 : appliedFiltersRef.current[channel] || 0
@@ -1449,7 +1455,7 @@ const Connection: React.FC<ConnectionProps> = ({
         onehighRef.current = Array.from({ length: channelCount }, () => new HighPassFilter());
         onehighRef.current.forEach(filter => filter.setSamplingRate(rate));
         notchFiltersRef.current.forEach(filter => filter.setbits(rate));
-        EXGFiltersRef.current.forEach(filter => filter.setbits("12", rate));
+        EXGFiltersRef.current.forEach(filter => filter.setbits(String(detectedBitsRef.current), rate));
     }
     // Function to get battery icon based on level
     const getBatteryIcon = (level: number | null) => {
@@ -1578,6 +1584,8 @@ const Connection: React.FC<ConnectionProps> = ({
             // updateDeviceConfiguration writes the ref synchronously before START.
             const channelCount = deviceConfigRef.current.maxChannels;
             console.log("Initializing filters for", channelCount, "channels");
+            // NPG boards send 12-bit samples; set it before any filter or sample uses it.
+            detectedBitsRef.current = 12;
 
             // A validated Band is still a Band when its optional IMU is absent.
             const bandProfile = !!info || (legacy?.band ?? imu !== null);
@@ -2078,6 +2086,7 @@ const Connection: React.FC<ConnectionProps> = ({
         const SYNC_BYTE1 = 0xc7; // First synchronization byte to identify the start of a packet
         const SYNC_BYTE2 = 0x7c; // Second synchronization byte
         const END_BYTE = 0x01; // End byte to signify the end of a packet
+        const ADC_MID = adcMid(detectedBitsRef.current);
         // WHORU identifies the frame format. Treat the profile rate as the
         // initial setting, not permanent proof of the firmware's clock.
         const monitor = samplingrateref.current ? createSignalMonitor(samplingrateref.current) : null;
@@ -2114,10 +2123,10 @@ const Connection: React.FC<ConnectionProps> = ({
                     const row = [counter];
                     for (let channel = 0; channel < NUM_CHANNELS; channel++) {
                         const pos = offset + HEADER_LENGTH + channel * 2;
-                        const value = (buffer[pos] << 8) | buffer[pos + 1];
+                        const value = ((buffer[pos] << 8) | buffer[pos + 1]) - ADC_MID;
                         const filter = filters[channel];
                         if (!filter) {
-                            row.push(value);
+                            row.push(value / ADC_MID);
                             continue;
                         }
                         const builtIn = !customModeRef.current;
