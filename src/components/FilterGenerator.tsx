@@ -18,7 +18,7 @@ import {
 import { loadCustomSpec, loadGeneratorRate, saveCustomSpec, saveGeneratorRate } from "@/lib/customFilterStore";
 import { toast } from "@/lib/toast";
 
-const card = "rounded-xl border bg-card text-card-foreground";
+const card = "stream-surface text-card-foreground"; // same panels as the visualizer
 
 export default function FilterGenerator() {
     use(browser("The filter design is stored in localStorage."));
@@ -96,10 +96,13 @@ export default function FilterGenerator() {
     };
 
     return (
-        // Large screens: exactly one screen tall, nothing scrolls the page.
-        <div className="flex min-h-screen flex-col lg:h-screen lg:overflow-hidden">
-            <Navbar />
-            <main className="flex w-full flex-1 flex-col gap-3 p-3 md:p-4 lg:min-h-0">
+        // Like the visualizer: one screen tall (dvh) from tablets up, with the
+        // workspace inset (12px, 8px on phones). Phones stack and scroll.
+        <div className="stream-workspace flex min-h-dvh flex-col bg-g md:h-dvh md:overflow-hidden">
+            <div className="bg-highlight">
+                <Navbar />
+            </div>
+            <main className="flex w-full flex-1 flex-col gap-[var(--stream-gap)] p-[var(--stream-gap)] md:min-h-0">
                 <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
                     <h1 className="text-xl font-semibold tracking-tight">Filter generator</h1>
                     <p className="text-sm text-muted-foreground">
@@ -108,8 +111,9 @@ export default function FilterGenerator() {
                     </p>
                 </div>
 
-                <div className="grid flex-1 gap-3 lg:min-h-0 lg:grid-cols-[260px_minmax(0,1fr)_minmax(0,1fr)]">
-                    <section className={`${card} space-y-3 self-start p-4`} aria-label="Filter design">
+                {/* Tablet/laptop: design on the left, response above code. Wide: three columns. */}
+                <div className="grid flex-1 gap-[var(--stream-gap)] md:min-h-0 md:grid-cols-[minmax(220px,260px)_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)_minmax(0,1fr)] xl:grid-cols-[260px_minmax(0,1fr)_minmax(0,1fr)] xl:grid-rows-[minmax(0,1fr)]">
+                    <section className={`${card} thin-scrollbar space-y-3 self-start p-4 md:row-span-2 md:max-h-full md:overflow-y-auto xl:row-span-1`} aria-label="Filter design">
                         <div className="space-y-1">
                             <Label htmlFor="fg-rate" className="text-xs text-muted-foreground">Sampling rate (Hz)</Label>
                             <Input
@@ -131,8 +135,8 @@ export default function FilterGenerator() {
                         </p>
                     </section>
 
-                    <div className="flex min-w-0 flex-col gap-3 lg:min-h-0">
-                        <section className={`${card} flex flex-col p-4 lg:min-h-0 lg:flex-1`} aria-label="Frequency response">
+                    <div className="flex min-h-[260px] min-w-0 flex-col md:min-h-0">
+                        <section className={`${card} flex flex-col p-4 md:min-h-0 md:flex-1 max-md:flex-1`} aria-label="Frequency response">
                             <h2 className="mb-2 text-sm font-medium">Frequency response</h2>
                             <div className="flex min-h-0 flex-1 items-center justify-center">
                                 {sos ? <ResponseChart sos={sos} rate={rate} edges={([] as number[]).concat(cutoffs(spec))}
@@ -143,7 +147,7 @@ export default function FilterGenerator() {
 
                     </div>
 
-                    <section className={`${card} flex min-w-0 flex-col overflow-hidden lg:min-h-0`} aria-label="Arduino code">
+                    <section className={`${card} flex min-h-[260px] min-w-0 flex-col overflow-hidden md:min-h-0`} aria-label="Arduino code">
                         <div className="flex items-center justify-between gap-2 border-b px-4 py-2">
                             <span className="truncate font-mono text-xs text-muted-foreground">
                                 {fn}.ino{sos && ` · ${sos.length} section${sos.length === 1 ? "" : "s"}`}
