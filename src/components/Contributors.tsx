@@ -43,6 +43,11 @@ const contributors = [
     avatar: "https://avatars.githubusercontent.com/u/100466756?v=4",
   },
   {
+    name: "Krishnanshu Mittal",
+    github: "CIumsy",
+    avatar: "https://avatars.githubusercontent.com/u/76506050?v=4",
+  },
+  {
     name: "Mahesh Tupe",
     github: "Asc91",
     avatar: "https://avatars.githubusercontent.com/u/55803500?v=4",

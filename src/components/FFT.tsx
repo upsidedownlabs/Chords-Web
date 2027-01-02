@@ -14,7 +14,8 @@ import React, {
 import { Expand, Shrink } from "lucide-react";
 import { useTheme } from "next-themes";
 import BandPowerGraph from "./BandPowerGraph";
-import { WebglPlot, ColorRGBA, WebglLine } from "webgl-plot";
+import { type WebglPlot, ColorRGBA, WebglLine } from "webgl-plot";
+import { createWebglPlot } from "@/lib/webgl";
 import BrightCandleView from "./CandleLit";
 
 interface CanvasProps {
@@ -275,7 +276,8 @@ const FFT = forwardRef(
             canvas.className = "w-full h-full block rounded-xl";
             container.appendChild(canvas);
             try {
-                const plot = new WebglPlot(canvas);
+                const plot = createWebglPlot(canvas);
+                if (!plot) { canvas.remove(); return; } // no WebGL: reported, nothing drawn
                 const line = new WebglLine(new ColorRGBA(0, 0, 0, 1), dataPointCountRef.current);
                 line.lineSpaceX(-1, 2 / line.numPoints);
                 plot.addLine(line);

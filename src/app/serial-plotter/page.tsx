@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useState, useRef, useCallback } from "react";
-import { WebglPlot, WebglLine, ColorRGBA } from "webgl-plot";
+import { type WebglPlot, WebglLine, ColorRGBA } from "webgl-plot";
+import { canPlot, createWebglPlot } from "@/lib/webgl";
 import { Button } from "@/components/ui/button";
 import Navbar from "@/components/Navbar";
 import { toast } from "@/lib/toast";
@@ -79,7 +80,8 @@ const SerialPlotter = () => {
         canvas.width = canvas.clientWidth;
         canvas.height = canvas.clientHeight;
 
-        const wglp = new WebglPlot(canvas);
+        const wglp = createWebglPlot(canvas);
+        if (!wglp) return; // no WebGL (hardware acceleration off): reported, nothing drawn
         wglpRef.current = wglp;
         linesRef.current = [];
         sweepPositions.current = new Array(6).fill(0); // always reset sweep to left edge
@@ -173,15 +175,20 @@ const SerialPlotter = () => {
     };
 
     const connectToSerial = useCallback(async () => {
+        // No WebGL: the plotter can't draw, so don't connect for it. Monitor only
+        // (text and Send, no canvas) works without WebGL.
+        if (viewMode !== "monitor" && !canPlot()) return;
         try {
             const ports = await (navigator as any).serial.getPorts();
-            let selectedPort = ports.length > 0 ? ports[0] : null;
+            // Auto-pick only when one permitted board is plugged in; with more,
+            // show the picker so the user chooses which board to open.
+            let selectedPort = ports.length === 1 ? ports[0] : null;
 
             if (!selectedPort) {
                 selectedPort = await (navigator as any).serial.requestPort();
             }
 
-            await selectedPort.open({ baudRate: baudRateref.current });
+            await selectedPort.open({ baudRate: baudRateref.current, bufferSize: 64 * 1024 }); // default 255 B overflows on short stalls
             setRawData("");
             setData([]);
             setPort(selectedPort);
@@ -197,7 +204,7 @@ const SerialPlotter = () => {
         } catch (err) {
             console.warn("Error connecting to serial:", err);
         }
-    }, [baudRateref.current, setPort, setIsConnected, setRawData, wglpRef, linesRef]);
+    }, [baudRateref.current, setPort, setIsConnected, setRawData, wglpRef, linesRef, viewMode]);
 
     const readSerialData = async (serialPort: SerialPort) => {
         const READ_TIMEOUT = 5000;
@@ -396,9 +403,9 @@ const SerialPlotter = () => {
                 {/* Plotter */}
                 {viewMode !== "monitor" && (
                     <div className="w-full flex flex-col flex-grow min-h-[40vh]">
-                        <div className="border shadow-lg bg-[#1a1a2e] p-2 w-full h-full flex flex-col">
+                        <div className="border shadow-lg bg-[#1a1a2e] p-2 w-full h-full flex flex-col rounded-xl overflow-hidden">
                             <div className="canvas-container w-full h-full flex items-center justify-center overflow-hidden">
-                                <canvas ref={canvasRef} className="w-full h-full" />
+                                <canvas ref={canvasRef} className="w-full h-full rounded-lg" />
                             </div>
                         </div>
                     </div>
@@ -408,7 +415,7 @@ const SerialPlotter = () => {
                 {viewMode !== "plotter" && (
                     <div
                         ref={rawDataRef}
-                        className="w-full border shadow-lg bg-[#1a1a2e] text-white overflow-auto flex flex-col"
+                        className="w-full border shadow-lg bg-[#1a1a2e] text-white overflow-auto flex flex-col rounded-xl"
                         style={{
                             height: viewMode === "monitor" ? "calc(100vh - 100px)" : "35vh",
                             maxHeight: viewMode === "monitor" ? "calc(100vh - 100px)" : "35vh",

@@ -29,10 +29,11 @@ function mount(datastream = noop, accept = true, onPauseChange = noop) {
     let index;
     const hooks = {
         useRef: current => refs[index++] ??= { current }, useCallback: fn => fn,
-        useState: value => [value, noop], useReducer: () => [0, noop], useEffect: noop,
+        useState: value => [value, noop], useReducer: () => [0, noop], useDeferredValue: value => value, memo: component => component, useEffect: noop,
     };
     const mocks = { ...hooks, default: hooks, Notch: Filter, EXGFilter: Filter, HighPassFilter: Filter,
         useTheme: () => ({}), useRouter: noop, toast: { success: noop, message: noop, warning: noop, error: e => errors.push(e) },
+        canPlot: () => true, // WebGL available (not in this fake DOM)
         saveAs: (...args) => downloads.push(args) };
     class Worker {
         postMessage(msg) {

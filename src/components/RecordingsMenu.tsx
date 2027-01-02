@@ -3,6 +3,7 @@ import { Download, FileArchive, Trash2 } from 'lucide-react';
 import { splitRecordingName } from './recordingName';
 import { Button } from './ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover';
+import { Tip } from './ui/tip';
 
 export type RecordingEntry = { filename: string; motion: boolean; incomplete: boolean };
 type Props = {
@@ -82,14 +83,20 @@ export default function RecordingsMenu({ recording, list, width, download, remov
             reset(); setNotice(''); setBusy(false); setFailed(false); setFiles([]);
             if (open) setRevision(n => n + 1);
         }}>
+            {/* aria-disabled, not disabled: a disabled button gets no hover, so its
+                tooltip couldn't say why. The click is blocked while recording. */}
+            <Tip label={recording ? 'Stop recording to manage files' : 'Recordings'}>
             <PopoverTrigger asChild>
-                <Button className="rounded-lg px-3" disabled={recording} aria-label="Recordings"
-                    title={recording ? 'Stop recording to manage files' : 'Recordings'}>
+                <Button className="rounded-lg px-3 aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+                    aria-disabled={recording || undefined} aria-label="Recordings"
+                    aria-description={recording ? 'Stop recording to manage files' : undefined}
+                    onClick={(e) => { if (recording) e.preventDefault(); }}>
                     <FileArchive size={16} /><span className="hidden min-[1230px]:inline ml-1.5">Recordings</span>
                 </Button>
             </PopoverTrigger>
-            <PopoverContent aria-label="Recordings" collisionPadding={12} side="top" sideOffset={8}
-                className="w-[min(27rem,calc(100vw-24px))] max-h-[var(--radix-popover-content-available-height)] overflow-y-auto space-y-3 rounded-xl p-3 sm:p-4 shadow-lg">
+            </Tip>
+            <PopoverContent aria-label="Recordings" collisionPadding={12} side="top" sideOffset={12}
+                className="w-[min(27rem,calc(100vw-24px))] max-h-[var(--radix-popover-content-available-height)] overflow-y-auto space-y-3 rounded-md p-3 sm:p-4">
                 {picker ? <>
                     <h3 className="font-semibold">Choose channels</h3>
                     <RecordingName name={picker.name} />

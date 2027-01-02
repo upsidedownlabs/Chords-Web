@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { EXGFilter, HighPassFilter, Notch, isFilterAvailable } from '../src/components/filters';
+import { EXGFilter, HighPassFilter, Notch, isFilterAvailable } from '../src/lib/builtInFilters';
 
 // Compare steady-state RMS (longer windows for fractional cycles), after the startup transient.
 function gain(rate: number, hz: number, process: (x: number) => number) {

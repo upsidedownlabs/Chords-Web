@@ -16,15 +16,21 @@ function mount(storage = new Map(), connected = false, onError = assert.fail) {
     const noop = () => {};
     let state = 0;
     const hooks = { useState: v => [state++ === 0 ? connected : v, noop], useRef: current => ({ current }), useEffect: noop,
-        useCallback: fn => fn, useReducer: () => [0, noop] };
+        useCallback: fn => fn, useReducer: () => [0, noop], useDeferredValue: value => value, memo: component => component };
     const mocks = { ...hooks, default: hooks, useTheme: () => ({}), useRouter: noop, jsx: noop, jsxs: noop,
-        toast: { message: noop, error: onError, success: noop } };
+        toast: { message: noop, error: onError, success: noop },
+        canPlot: () => true }; // WebGL available (it isn't in this fake DOM)
     const modules = {};
-    for (const name of ['bandInfo.ts', 'bleRate.ts', 'bleNotifications.ts', 'filters.tsx', 'boards.ts']) {
+    for (const name of ['bandInfo.ts', 'bleRate.ts', 'bleNotifications.ts', 'boards.ts']) {
         const mod = modules['./' + name.split('.')[0]] = {};
         new Function('exports', 'localStorage', compile(readFileSync('src/components/' + name, 'utf8')))(mod, {
             getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v),
         });
+    }
+    // The built-in filters are designed by the Butterworth module; load both for real.
+    for (const name of ['butterworth', 'builtInFilters']) {
+        const mod = modules['@/lib/' + name] = {};
+        new Function('exports', 'require', compile(readFileSync(`src/lib/${name}.ts`, 'utf8')))(mod, id => modules[id]);
     }
     class Characteristic extends EventTarget {
         async startNotifications() {}
@@ -72,7 +78,8 @@ test('startup recording stays raw through lock while live filters start on confi
     await ui.handleRecord();
     for (let i = 0; i < 50; i++) emit();
     assert.deepEqual(rates, [125, 500]);
-    assert.ok(rows.every(row => row[1] === 1234 / 2048), '12-bit samples must fit the WebGL axis before lock');
+    // Centred on mid-scale: 12-bit counts map to -1…1 before lock.
+    assert.ok(rows.every(row => row[1] === (1234 - 2048) / 2048), '12-bit samples must fit the WebGL axis before lock');
     for (let i = 0; i < 200; i++) emit();
     await ui.handleRecord();
     assert.equal(ui.samplingrateref.current, 500);
