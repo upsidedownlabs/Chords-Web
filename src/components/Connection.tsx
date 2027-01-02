@@ -2121,9 +2121,13 @@ const Connection: React.FC<ConnectionProps> = ({
                     const counter = buffer[offset + 2];
                     monitor?.sample(counter);
                     const row = [counter];
+                    // Raw recordings keep the device ADC counts, not the -1…1 display values.
+                    const raw = isRecordingRef.current && recordRawRef.current ? [counter] : undefined;
                     for (let channel = 0; channel < NUM_CHANNELS; channel++) {
                         const pos = offset + HEADER_LENGTH + channel * 2;
-                        const value = ((buffer[pos] << 8) | buffer[pos + 1]) - ADC_MID;
+                        const count = (buffer[pos] << 8) | buffer[pos + 1];
+                        raw?.push(count);
+                        const value = count - ADC_MID;
                         const filter = filters[channel];
                         if (!filter) {
                             row.push(value / ADC_MID);
@@ -2134,7 +2138,7 @@ const Connection: React.FC<ConnectionProps> = ({
                         const exg = filter.exg.process(high, builtIn ? appliedEXGFiltersRef.current[channel] : 0);
                         row.push(applyCustomFilter(channel, filter.notch.process(exg, builtIn ? appliedFiltersRef.current[channel] : 0)));
                     }
-                    deliverSignal(row);
+                    deliverSignal(row, raw);
                     if (previous !== null && counter !== (previous + 1) % 256) {
                         console.warn(`Signal counter discontinuity: ${previous} → ${counter}`);
                     }

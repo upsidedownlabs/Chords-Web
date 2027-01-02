@@ -4,13 +4,15 @@ import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { ModeToggle } from "./Theming/mode-toggle";
 import { GitHubLogoIcon } from "@radix-ui/react-icons";
+import { SlidersHorizontal } from "lucide-react";
 import { Button } from "./ui/button";
 import Contributors from "./Contributors";
 import { Badge } from "./ui/badge";
 import { useTheme } from "next-themes";
 import packageJson from "../../package.json";
 
-const Navbar = () => {
+// showFilterGenerator: the landing page links to the Filter Generator.
+const Navbar = ({ showFilterGenerator = false }: { showFilterGenerator?: boolean }) => {
   const { theme, setTheme, systemTheme } = useTheme();
   const [mounted, setMounted] = useState(false);
 
@@ -44,6 +46,14 @@ const Navbar = () => {
             </Badge>
           </div>
           <div className="flex gap-0 md:gap-2 items-center">
+            {showFilterGenerator && (
+              <Link href="/filter-generator">
+                <Button variant={"ghost"} size={"sm"} className="gap-2 font-medium" aria-label="Filter Generator">
+                  <SlidersHorizontal width={20} height={20} />
+                  <span className="hidden sm:inline">Filter Generator</span>
+                </Button>
+              </Link>
+            )}
             <ModeToggle />
             <Link
               href="https://github.com/upsidedownlabs/Chords-Web"
