@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
-    SosFilter, butterSOS, cutoffs, designProblem, designSOS, exportProblem, functionName, generateArduino, parseSpec,
+    SosFilter, butterSOS, cutoffs, designProblem, designSOS, functionName, generateJavaScript, parseSpec, stabilityProblem,
     type FilterSpec, type FilterType, type Section,
 } from '../src/lib/butterworth';
 
@@ -89,91 +89,64 @@ test('parses stored specs and rejects junk', () => {
     assert.equal(parseSpec({ type: 'lowpass', order: false, freq: 30, width: 0 }), null);
 });
 
-test('generates filter_gen.py-style Arduino code', () => {
+// Run the generated source and return the filter it builds.
+function runGenerated(code: string, fn: string): (x: number) => number {
+    return new Function(`${code}\nreturn ${fn}();`)() as (x: number) => number;
+}
+
+test('generates self-contained JavaScript', () => {
     const spec: FilterSpec = { type: 'bandpass', order: 2, freq: 10, width: 4 };
     const sos = designSOS(spec, 250)!;
-    const code = generateArduino(spec, 250, sos, 'my filter');
-    assert.match(code, /^\/\/ Band-Pass Butterworth IIR digital filter/);
-    assert.match(code, /Sampling rate: 250\.0 Hz, frequency: \[8\.0, 12\.0\] Hz\./);
-    assert.match(code, /float my_filter\(float input\)/);
-    assert.equal(code.match(/static float z1, z2;/g)?.length, sos.length);
-    assert.match(code, /output = -?\d+\.\d{8}\*x/);
+    const code = generateJavaScript(spec, 250, sos, 'my filter');
+    assert.match(code, /^\/\/ Band-pass Butterworth IIR digital filter/);
+    assert.match(code, /Sampling rate: 250 Hz, frequency: \[8, 12\] Hz, order 2\./);
+    assert.match(code, /function my_filter\(\) \{/);
+    assert.equal(code.match(/^ {4}\[.*\],$/gm)?.length, sos.length);
+    assert.equal(typeof runGenerated(code, 'my_filter'), 'function');
+});
+
+test('generated code matches the live filter exactly', () => {
+    for (const [spec, rate] of [
+        [{ type: 'lowpass', order: 20, freq: 30, width: 0 }, 500],
+        [{ type: 'highpass', order: 2, freq: 0.1, width: 0 }, 250],
+        [{ type: 'bandpass', order: 4, freq: 10, width: 4 }, 250],
+        [{ type: 'bandstop', order: 2, freq: 50, width: 4 }, 500],
+        [{ type: 'lowpass', order: 20, freq: 0.1, width: 0 }, 500], // tiny numerators, fine in 64-bit
+        [{ type: 'highpass', order: 2, freq: 249.99, width: 0 }, 500], // passband against Nyquist
+    ] as [FilterSpec, number][]) {
+        const sos = designSOS(spec, rate)!;
+        const generated = runGenerated(generateJavaScript(spec, rate, sos, ''), spec.type);
+        const live = new SosFilter(sos);
+        let seed = 1;
+        for (let i = 0; i < 5000; i++) {
+            seed = (seed * 16807) % 2147483647;
+            const x = seed / 2147483647 - 0.5 + Math.sin(i / 7);
+            assert.equal(generated(x), live.process(x), `${spec.type} ${spec.freq} Hz, sample ${i}`);
+        }
+    }
+});
+
+test('generated filters keep their own state', () => {
+    const spec: FilterSpec = { type: 'lowpass', order: 4, freq: 30, width: 0 };
+    const code = generateJavaScript(spec, 500, designSOS(spec, 500)!, 'lp');
+    const a = runGenerated(code, 'lp'), b = runGenerated(code, 'lp');
+    for (let i = 0; i < 100; i++) a(1);
+    assert.notEqual(a(1), b(1));
+});
+
+test('unstable sections are refused', () => {
+    assert.equal(stabilityProblem(designSOS({ type: 'lowpass', order: 20, freq: 30, width: 0 }, 500)!), null);
+    assert.match(stabilityProblem([[1, 0, 0, 1, 0, 1.01]]) ?? '', /unstable/);
+    assert.match(stabilityProblem([[1, 0, 0, 1, -2.5, 1]]) ?? '', /unstable/);
+});
+
+test('function names are valid JavaScript identifiers', () => {
     assert.equal(functionName('', 'lowpass'), 'lowpass');
     assert.equal(functionName('2nd', 'lowpass'), '_2nd');
-});
-
-// Run the exported code's own coefficients, as an Arduino would.
-function exportedSections(code: string): number[][] {
-    const n = String.raw`(-?\d+(?:\.\d+)?(?:e[-+]?\d+)?)`;
-    const xs = [...code.matchAll(new RegExp(String.raw`x = output - ${n}\*z1 - ${n}\*z2;\s*output = ${n}\*x \+ ${n}\*z1 \+ ${n}\*z2;`, 'g'))];
-    return xs.map(m => [m[3], m[4], m[5], '1', m[1], m[2]].map(Number));
-}
-
-test('exported code keeps unity DC gain for high-order low-pass designs', () => {
-    for (const order of [4, 12, 20]) {
-        const spec: FilterSpec = { type: 'lowpass', order, freq: 30, width: 0 };
-        const sos = designSOS(spec, 500)!;
-        const exported = exportedSections(generateArduino(spec, 500, sos, ''));
-        assert.equal(exported.length, sos.length);
-        const filter = new SosFilter(exported as Section[]);
-        let out = 0;
-        for (let i = 0; i < 5000; i++) out = filter.process(1);
-        assert.ok(Math.abs(out - 1) < 1e-3, `order ${order}: DC gain ${out}`);
-    }
-});
-
-// The generated .ino in 32-bit float, as an AVR board runs it: every step rounded.
-function floatDcGain(code: string, samples: number) {
-    const sections = exportedSections(code).map((row) => row.map(Math.fround));
-    const z1 = sections.map(() => 0), z2 = sections.map(() => 0);
-    let y = 0;
-    for (let n = 0; n < samples; n++) {
-        y = 1;
-        sections.forEach(([b0, b1, b2, , a1, a2], i) => {
-            const x = Math.fround(Math.fround(y - Math.fround(a1 * z1[i])) - Math.fround(a2 * z2[i]));
-            y = Math.fround(Math.fround(Math.fround(b0 * x) + Math.fround(b1 * z1[i])) + Math.fround(b2 * z2[i]));
-            z2[i] = z1[i];
-            z1[i] = x;
-        });
-    }
-    return y;
-}
-
-test('designs that fail in 32-bit float are refused for export', () => {
-    // Order 20 at 0.1 Hz: numerators near 1e-65 underflow in float, so the
-    // generated code outputs 0 although the 64-bit filter passes DC.
-    const tiny: FilterSpec = { type: 'lowpass', order: 20, freq: 0.1, width: 0 };
-    const tinySos = designSOS(tiny, 500)!;
-    assert.equal(floatDcGain(generateArduino(tiny, 500, tinySos, ''), 100_000), 0);
-    assert.match(exportProblem(tinySos, 500) ?? '', /32-bit float/);
-    // The same order at 30 Hz runs fine in float and exports.
-    const fine: FilterSpec = { type: 'lowpass', order: 20, freq: 30, width: 0 };
-    const fineSos = designSOS(fine, 500)!;
-    assert.ok(Math.abs(floatDcGain(generateArduino(fine, 500, fineSos, ''), 5_000) - 1) < 1e-2);
-    assert.equal(exportProblem(fineSos, 500), null);
-    // Common EEG/ECG choices stay exportable.
-    for (const [spec, rate] of [
-        [{ type: 'highpass', order: 2, freq: 0.1, width: 0 }, 250],
-        [{ type: 'highpass', order: 4, freq: 0.5, width: 0 }, 500],
-        [{ type: 'bandstop', order: 2, freq: 50, width: 4 }, 250],
-        [{ type: 'lowpass', order: 12, freq: 30, width: 0 }, 500],
-    ] as [FilterSpec, number][]) assert.equal(exportProblem(designSOS(spec, rate)!, rate), null, `${spec.type} ${spec.freq}`);
-});
-
-test('the export check looks at the stopband and narrow bands, not just the peak', () => {
-    // Order-20 high-pass at 0.1 Hz: fine at its peak, but in float a 0.05 Hz tone
-    // leaks through at ~4 % instead of being blocked.
-    const leaky: FilterSpec = { type: 'highpass', order: 20, freq: 0.1, width: 0 };
-    assert.match(exportProblem(designSOS(leaky, 500)!, 500) ?? '', /32-bit float/);
-    // A 0.01 Hz wide band falls between frequency grid points and settles far too
-    // slowly to verify: refused, not passed unchecked.
-    const narrow: FilterSpec = { type: 'bandpass', order: 20, freq: 50, width: 0.01 };
-    assert.match(exportProblem(designSOS(narrow, 500)!, 500) ?? '', /32-bit float/);
-});
-
-test('function names avoid C++ keywords and Arduino entry points', () => {
-    assert.equal(functionName('float', 'lowpass'), '_float');
-    assert.equal(functionName('loop', 'lowpass'), '_loop');
-    assert.equal(functionName('myFilter', 'lowpass'), 'myFilter');
+    assert.equal(functionName('function', 'lowpass'), '_function');
+    assert.equal(functionName('class', 'lowpass'), '_class');
+    assert.equal(functionName('sections', 'lowpass'), '_sections');
+    assert.equal(functionName('my filter', 'lowpass'), 'my_filter');
+    assert.equal(functionName('$eeg', 'lowpass'), '$eeg');
     assert.equal(functionName(' ', 'highpass'), 'highpass');
 });

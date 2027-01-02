@@ -369,176 +369,68 @@ export function frequencyResponse(sos: Section[], rate: number, points = 256): {
     });
 }
 
-// -------------------------------------------------------------- Arduino code
+// ----------------------------------------------------------- JavaScript code
 
-// filter_gen.py prints coefficients with "%.8f". That rounds the tiny gain
-// of high-order designs (e.g. order 12 low-pass at 30 Hz, 500 Hz) to zero, so
-// those get 9 significant digits in exponent form instead.
-function coefficient(x: number) {
-    if (Object.is(x, -0)) return '-0.00000000';
-    return x !== 0 && Math.abs(x) < 1e-4 ? x.toExponential(8) : x.toFixed(8);
-}
+// Words JavaScript reserves (strict mode included), plus names the generated code
+// itself uses, which can't name the filter.
+const RESERVED = new Set(('await break case catch class const continue debugger default delete do else enum export ' +
+    'extends false finally for function if implements import in instanceof interface let new null package private ' +
+    'protected public return static super switch this throw true try typeof var void while with yield ' +
+    'arguments eval undefined NaN Infinity sections z1 z2 input output').split(' '));
 
-// C++ keywords, and Arduino's own setup()/loop(), can't name the function.
-const RESERVED = new Set(('alignas alignof and and_eq asm auto bitand bitor bool break case catch char char8_t char16_t ' +
-    'char32_t class compl concept const consteval constexpr constinit const_cast continue co_await co_return co_yield ' +
-    'decltype default delete do double dynamic_cast else enum explicit export extern false float for friend goto if ' +
-    'inline int long mutable namespace new noexcept not not_eq nullptr operator or or_eq private protected public ' +
-    'register reinterpret_cast requires return short signed sizeof static static_assert static_cast struct switch ' +
-    'template this thread_local throw true try typedef typeid typename union unsigned using virtual void volatile ' +
-    'wchar_t while xor xor_eq setup loop main').split(' '));
-
-// Python's repr() of a float: 10 -> "10.0", 0.5 -> "0.5".
-function pyFloat(x: number) {
-    return Number.isInteger(x) ? x.toFixed(1) : String(x);
-}
-
-/** A C identifier for the generated function; falls back to the filter type. */
+/** A JavaScript identifier for the generated function; falls back to the filter type. */
 export function functionName(name: string, type: FilterType) {
-    const cleaned = name.trim().replace(/[^A-Za-z0-9_]/g, '_');
+    const cleaned = name.trim().replace(/[^A-Za-z0-9_$]/g, '_');
     if (!cleaned) return type;
     return /^[0-9]/.test(cleaned) || RESERVED.has(cleaned) ? `_${cleaned}` : cleaned;
 }
 
-// The generated code runs in 32-bit float (AVR boards have no 64-bit double).
-// Some valid designs don't survive that: an order-20 low-pass at 0.1 Hz and
-// 500 Hz has numerators near 1e-65, so the outputs underflow to 0, and poles
-// very close to 1 lose too much precision (an order-20 high-pass at 0.1 Hz lets
-// a 0.05 Hz tone through at ~4 % instead of blocking it). The JavaScript filter
-// (64-bit) is fine, so check the export on its own: run the code's exact steps
-// (printed coefficients, Direct Form II) in float32 and float64 side by side,
-// on tones across the response: the peak, each -3 dB cutoff, a point in each
-// stopband and DC. The error is measured against the input, not the output, so
-// a stopband (output near 0) can't hide a large error.
-// Error RMS / input RMS. Float DF-II can't do much better near DC: even the
-// standard order-2 0.1 Hz high-pass at 250 SPS is off by ~1.7 % of the input
-// around its cutoff (what filter_gen.py users always got), so refusing at 3 %
-// keeps the common designs and stops the broken ones (order 20 at 0.1 Hz: 8 %).
-const EXPORT_TOLERANCE = 0.03;
-
-// |H| at one frequency.
-function gainAt(sos: Section[], rate: number, hz: number): number {
-    const w = 2 * Math.PI * hz / rate;
-    const z1 = C(Math.cos(w), -Math.sin(w));
-    const z2 = C(Math.cos(2 * w), -Math.sin(2 * w));
-    let h = C(1);
-    for (const [b0, b1, b2, a0, a1, a2] of sos) {
-        h = mul(h, div(add(add(C(b0), scale(z1, b1)), scale(z2, b2)), add(add(C(a0), scale(z1, a1)), scale(z2, a2))));
-    }
-    return abs(h);
-}
-
-// Frequencies to test: peak, -3 dB crossings, a stopband point beyond each, DC.
-function testTones(sos: Section[], rate: number): number[] {
-    const nyquist = rate / 2;
-    const gain = (hz: number) => gainAt(sos, rate, hz);
-    // Log-spaced, so cutoffs near 0 Hz (0.1 Hz at 500 SPS) are resolved too.
-    const grid = Array.from({ length: 400 }, (_, i) => nyquist * 1e-5 * (0.999e5) ** (i / 399));
-    let best = 0;
-    grid.forEach((hz, i) => { if (gain(hz) > gain(grid[best])) best = i; });
-    // A narrow band (0.01 Hz wide) can fall between grid points: refine the peak
-    // between the best point's neighbours (golden-section search).
-    let lo = grid[Math.max(0, best - 1)], hi = grid[Math.min(grid.length - 1, best + 1)];
-    for (let i = 0; i < 80; i++) {
-        const m1 = hi - (hi - lo) * 0.618, m2 = lo + (hi - lo) * 0.618;
-        if (gain(m1) < gain(m2)) lo = m1; else hi = m2;
-    }
-    const peak = (lo + hi) / 2;
-    const points = [...grid, peak].sort((a, b) => a - b);
-    const half = gain(peak) * Math.SQRT1_2;
-    const tones = new Set<number>([peak, 0]);
-    for (let i = 1; i < points.length; i++) {
-        let a = points[i - 1], b = points[i];
-        const below = gain(a) < half;
-        if (below === gain(b) < half) continue;
-        for (let k = 0; k < 60; k++) { // pin the -3 dB crossing
-            const mid = (a + b) / 2;
-            if ((gain(mid) < half) === below) a = mid; else b = mid;
-        }
-        const cutoff = (a + b) / 2;
-        tones.add(cutoff);
-        tones.add(cutoff < peak ? cutoff / 2 : (cutoff + nyquist) / 2); // into the stopband
-    }
-    return [...tones];
-}
-
-// Float64 and float32 runs of the generated code on one tone; error RMS / input RMS.
-function exportError(coeffs: number[][], rate: number, hz: number, samples: number): number {
-    const f = Math.fround;
-    const k32 = coeffs.map((row) => row.map(f));
-    const n = coeffs.length;
-    const d1 = new Float64Array(n), d2 = new Float64Array(n), s1 = new Float64Array(n), s2 = new Float64Array(n);
-    // Measure over the end, covering at least one period of a slow tone.
-    const tail = Math.min(Math.floor(samples / 2), Math.max(500, Math.floor(samples / 10), hz > 0 ? Math.ceil(rate / hz) : 0));
-    let err = 0, power = 0;
-    for (let t = 0; t < samples; t++) {
-        const input = Math.cos((2 * Math.PI * hz * t) / rate);
-        let yd = input, ys = f(input);
-        for (let i = 0; i < n; i++) {
-            const [b0, b1, b2, a1, a2] = coeffs[i];
-            const xd = yd - a1 * d1[i] - a2 * d2[i];
-            yd = b0 * xd + b1 * d1[i] + b2 * d2[i];
-            d2[i] = d1[i]; d1[i] = xd;
-            const [c0, c1, c2, e1, e2] = k32[i];
-            const xs = f(f(ys - f(e1 * s1[i])) - f(e2 * s2[i]));
-            ys = f(f(f(c0 * xs) + f(c1 * s1[i])) + f(c2 * s2[i]));
-            s2[i] = s1[i]; s1[i] = xs;
-        }
-        if (t >= samples - tail) {
-            if (!Number.isFinite(ys)) return Infinity;
-            err += (ys - yd) ** 2;
-            power += input * input;
-        }
-    }
-    return Math.sqrt(err / power);
-}
-
-/** Why the generated float code wouldn't match this design, or null. Can take ~1 s: run it off the main thread. */
-export function exportProblem(sos: Section[], rate: number): string | null {
-    // Slowest pole sets how long the filter takes to settle.
-    let radius = 0;
+/** Why these sections can't run as a filter (a pole on or outside the unit circle), or null. */
+export function stabilityProblem(sos: Section[]): string | null {
     for (const [, , , , a1, a2] of sos) {
         const disc = a1 * a1 - 4 * a2;
-        radius = Math.max(radius, disc < 0 ? Math.sqrt(a2) : Math.max(Math.abs((-a1 + Math.sqrt(disc)) / 2), Math.abs((-a1 - Math.sqrt(disc)) / 2)));
-    }
-    if (!(radius < 1)) return "This design is unstable and can't be exported.";
-    const settle = radius > 0 ? -1 / Math.log(radius) : 1;
-    // Poles this close to the unit circle (a very narrow band or a cutoff very near
-    // 0 Hz for the rate) are where float32 breaks down, and the filter takes too
-    // long to settle to verify: refuse rather than export unchecked code.
-    if (settle > MAX_SETTLE) return SLOW_PROBLEM;
-    // The values the code actually contains: coefficients as printed.
-    const coeffs = sos.map(([b0, b1, b2, , a1, a2]) => [b0, b1, b2, a1, a2].map((c) => Number(coefficient(c))));
-    for (const hz of testTones(sos, rate)) {
-        // Long enough to settle and to see a few periods of a slow tone.
-        const samples = Math.min(300_000, Math.max(2_000, Math.ceil(30 * settle) + 1_000, hz > 0 ? Math.ceil(3 * rate / hz) : 0));
-        if (!(exportError(coeffs, rate, hz, samples) <= EXPORT_TOLERANCE)) return FLOAT_PROBLEM;
+        const radius = disc < 0 ? Math.sqrt(a2) : Math.max(Math.abs((-a1 + Math.sqrt(disc)) / 2), Math.abs((-a1 - Math.sqrt(disc)) / 2));
+        if (!(radius < 1)) return "This design is unstable and can't be exported. Try a lower order or a cutoff further from 0 Hz and Nyquist.";
     }
     return null;
 }
-const MAX_SETTLE = 20_000; // samples per time constant (0.1 Hz order 2 at 250 SPS: ~570)
-const SLOW_PROBLEM = "This design is too narrow (or its cutoff too close to 0 Hz for this rate) to run reliably in the Arduino's 32-bit float. Try a lower order, a wider band, or a lower sampling rate.";
-const FLOAT_PROBLEM = "The Arduino code works in 32-bit float, and this design loses too much precision there (its numbers get too small or too close together). Try a lower order, or a cutoff further from 0 Hz and Nyquist.";
 
-/** The .ino source filter_gen.py emits for this filter. */
-export function generateArduino(spec: FilterSpec, rate: number, sos: Section[], name: string): string {
+/**
+ * Self-contained JavaScript for this filter. Coefficients are printed in full
+ * (String() round-trips a double exactly) and each sample goes through the same
+ * Direct Form II steps as SosFilter, so it matches the live filter and the chart.
+ */
+export function generateJavaScript(spec: FilterSpec, rate: number, sos: Section[], name: string): string {
+    const fn = functionName(name, spec.type);
     const freqs = cutoffs(spec);
-    const freqText = Array.isArray(freqs) ? `[${freqs.map(pyFloat).join(', ')}]` : pyFloat(freqs);
-    const print = { lowpass: 'Low-Pass', highpass: 'High-Pass', bandpass: 'Band-Pass', bandstop: 'Band-Stop' }[spec.type];
-    let out = `// ${print} Butterworth IIR digital filter, generated using filter_gen.py.\n`;
-    out += `// Sampling rate: ${pyFloat(rate)} Hz, frequency: ${freqText} Hz.\n`;
-    out += `// Filter is order ${spec.order}, implemented as second-order sections (biquads).\n`;
-    out += '// Reference: https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.butter.html\n';
-    out += `float ${functionName(name, spec.type)}(float input)\n{\n  float output = input;\n`;
-    for (const [b0, b1, b2, , a1, a2] of sos) {
-        out += '  {\n';
-        out += '    static float z1, z2; // filter section state\n';
-        out += `    float x = output - ${coefficient(a1)}*z1 - ${coefficient(a2)}*z2;\n`;
-        out += `    output = ${coefficient(b0)}*x + ${coefficient(b1)}*z1 + ${coefficient(b2)}*z2;\n`;
-        out += '    z2 = z1;\n';
-        out += '    z1 = x;\n';
-        out += '  }\n';
+    const freqText = Array.isArray(freqs) ? `[${freqs.join(', ')}]` : String(freqs);
+    const print = { lowpass: 'Low-pass', highpass: 'High-pass', bandpass: 'Band-pass', bandstop: 'Band-stop' }[spec.type];
+    const rows = sos.map(([b0, b1, b2, , a1, a2]) => `    [${[b0, b1, b2, a1, a2].map(String).join(', ')}],`);
+    return `// ${print} Butterworth IIR digital filter, generated by the Chords Filter Generator.
+// Sampling rate: ${rate} Hz, frequency: ${freqText} Hz, order ${spec.order}.
+// ${sos.length} second-order section${sos.length === 1 ? '' : 's'} (biquads), Direct Form II.
+// Same coefficients as scipy.signal.butter(..., output='sos').
+//
+// Usage: const filter = ${fn}();
+//        const y = filter(x); // one sample at a time, in order; keeps its own state
+function ${fn}() {
+  // One row per section: [b0, b1, b2, a1, a2] (a0 = 1).
+  const sections = [
+${rows.join('\n')}
+  ];
+  const z1 = new Float64Array(sections.length);
+  const z2 = new Float64Array(sections.length);
+  return function (input) {
+    let output = input;
+    for (let i = 0; i < sections.length; i++) {
+      const [b0, b1, b2, a1, a2] = sections[i];
+      const x = output - a1 * z1[i] - a2 * z2[i];
+      output = b0 * x + b1 * z1[i] + b2 * z2[i];
+      z2[i] = z1[i];
+      z1[i] = x;
     }
-    out += '  return output;\n}\n';
-    return out;
+    return output;
+  };
+}
+`;
 }

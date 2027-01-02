@@ -4,7 +4,7 @@ import FilterGenerator from "../../components/FilterGenerator";
 
 export const metadata: Metadata = {
   title: "Filter generator · Chords",
-  description: "Design Butterworth IIR filters and generate Arduino code for them.",
+  description: "Design Butterworth IIR filters and generate JavaScript code for them.",
 };
 
 export default function Page() {

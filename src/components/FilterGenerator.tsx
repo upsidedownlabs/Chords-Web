@@ -1,6 +1,6 @@
 "use client";
 
-import React, { use, useEffect, useMemo, useRef, useState } from "react";
+import React, { use, useMemo, useState } from "react";
 import { browser } from "react-dom";
 import Link from "next/link";
 import { Check, Copy, Download } from "lucide-react";
@@ -12,7 +12,7 @@ import { Label } from "./ui/label";
 import { Tip } from "./ui/tip";
 import { ResponseChart } from "./ResponseChart";
 import {
-    cutoffs, describe, designProblem, designSOS, exportProblem, functionName, generateArduino,
+    cutoffs, describe, designProblem, designSOS, functionName, generateJavaScript, stabilityProblem,
     type FilterSpec,
 } from "@/lib/butterworth";
 import { loadCustomSpec, loadGeneratorRate, saveCustomSpec, saveGeneratorRate } from "@/lib/customFilterStore";
@@ -34,47 +34,11 @@ export default function FilterGenerator() {
     };
 
     const sos = useMemo(() => designSOS(spec, rate), [spec, rate]);
-    // A valid design can still fail in the Arduino's 32-bit float, and checking it
-    // simulates the code (up to ~1 s), so it runs in a worker. `checkKey` names
-    // the design being checked; an answer counts only for the current key, and
-    // there's no code until it arrives.
-    const checkKey = sos ? JSON.stringify([rate, sos]) : "";
-    const [check, setCheck] = useState<{ key: string; problem: string | null } | null>(null);
-    const workerRef = useRef<{ worker: Worker; busy: boolean } | null>(null);
-    useEffect(() => {
-        if (!sos) return;
-        const key = checkKey;
-        const done = (problem: string | null) => setCheck((current) => (current?.key === key ? current : { key, problem }));
-        let slot = workerRef.current;
-        // A check still running is for old settings: stop it rather than wait.
-        if (slot?.busy) { slot.worker.terminate(); slot = workerRef.current = null; }
-        if (!slot) {
-            try {
-                const worker = new Worker(new URL("../../workers/exportCheckWorker.ts", import.meta.url), { type: "module" });
-                slot = workerRef.current = { worker, busy: false };
-            } catch {
-                // No workers: check here, after this render has painted.
-                const timer = setTimeout(() => done(exportProblem(sos, rate)), 0);
-                return () => clearTimeout(timer);
-            }
-        }
-        const current = slot;
-        current.busy = true;
-        current.worker.onmessage = ({ data }: MessageEvent<{ id: string; problem: string | null }>) => {
-            current.busy = false;
-            if (data.id === key) done(data.problem);
-        };
-        current.worker.postMessage({ id: key, sos, rate });
-    }, [sos, rate, checkKey]);
-    useEffect(() => () => {
-        workerRef.current?.worker.terminate();
-        workerRef.current = null; // a remount (Strict Mode) must not post to a dead worker
-    }, []);
-    const checking = !!sos && check?.key !== checkKey;
-    const floatProblem = !checking && check ? check.problem : null;
-    const problem = designProblem(spec, rate) ?? floatProblem;
+    // JavaScript runs in 64-bit float, the same as the live filter and the chart,
+    // so a valid, stable design exports as is.
+    const problem = designProblem(spec, rate) ?? (sos && stabilityProblem(sos));
     const fn = functionName(name, spec.type);
-    const code = sos && !checking && !floatProblem ? generateArduino(spec, rate, sos, name) : "";
+    const code = sos && !problem ? generateJavaScript(spec, rate, sos, name) : "";
 
     const copy = async () => {
         try {
@@ -87,10 +51,10 @@ export default function FilterGenerator() {
     };
 
     const download = () => {
-        const url = URL.createObjectURL(new Blob([code], { type: "text/plain" }));
+        const url = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
         const a = document.createElement("a");
         a.href = url;
-        a.download = `${fn}.ino`;
+        a.download = `${fn}.js`;
         a.click();
         URL.revokeObjectURL(url);
     };
@@ -106,8 +70,8 @@ export default function FilterGenerator() {
                 <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
                     <h1 className="text-xl font-semibold tracking-tight">Filter generator</h1>
                     <p className="text-sm text-muted-foreground">
-                        Butterworth IIR filters with Arduino code. Coefficients match
-                        {" "}<code className="text-xs">scipy.signal.butter(..., output=&apos;sos&apos;)</code>, as in filter_gen.py.
+                        Butterworth IIR filters as ready-to-use JavaScript. Coefficients match
+                        {" "}<code className="text-xs">scipy.signal.butter(..., output=&apos;sos&apos;)</code>.
                     </p>
                 </div>
 
@@ -147,10 +111,10 @@ export default function FilterGenerator() {
 
                     </div>
 
-                    <section className={`${card} flex min-h-[260px] min-w-0 flex-col overflow-hidden md:min-h-0`} aria-label="Arduino code">
+                    <section className={`${card} flex min-h-[260px] min-w-0 flex-col overflow-hidden md:min-h-0`} aria-label="JavaScript code">
                         <div className="flex items-center justify-between gap-2 border-b px-4 py-2">
                             <span className="truncate font-mono text-xs text-muted-foreground">
-                                {fn}.ino{sos && ` · ${sos.length} section${sos.length === 1 ? "" : "s"}`}
+                                {fn}.js{sos && ` · ${sos.length} section${sos.length === 1 ? "" : "s"}`}
                             </span>
                             <div className="flex gap-2">
                                 <Tip label="Copy the code">
@@ -158,7 +122,7 @@ export default function FilterGenerator() {
                                         {copied ? <Check size={15} /> : <Copy size={15} />}<span className="ml-1.5">{copied ? "Copied" : "Copy"}</span>
                                     </Button>
                                 </Tip>
-                                <Tip label={`Download ${fn}.ino`}>
+                                <Tip label={`Download ${fn}.js`}>
                                     <Button size="sm" className="h-8" disabled={!code} onClick={download}>
                                         <Download size={15} /><span className="ml-1.5">Download</span>
                                     </Button>
@@ -167,7 +131,7 @@ export default function FilterGenerator() {
                         </div>
                         {/* Wraps long lines; scrolls only for very high orders that can't fit. */}
                         <pre className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-all p-4 font-mono text-xs leading-relaxed">
-                            {code || (checking ? "// Checking the design runs correctly in 32-bit float…" : "// Fix the design to generate code")}
+                            {code || "// Fix the design to generate code"}
                         </pre>
                     </section>
                 </div>
