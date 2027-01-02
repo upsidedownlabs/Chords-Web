@@ -372,11 +372,12 @@ export function frequencyResponse(sos: Section[], rate: number, points = 256): {
 // ----------------------------------------------------------- JavaScript code
 
 // Words JavaScript reserves (strict mode included), plus names the generated code
-// itself uses, which can't name the filter.
+// itself uses (its locals and the globals it calls), which can't name the filter:
+// a factory named Float64Array or Number would shadow the global it relies on.
 const RESERVED = new Set(('await break case catch class const continue debugger default delete do else enum export ' +
     'extends false finally for function if implements import in instanceof interface let new null package private ' +
     'protected public return static super switch this throw true try typeof var void while with yield ' +
-    'arguments eval undefined NaN Infinity sections z1 z2 input output').split(' '));
+    'arguments eval undefined NaN Infinity Float64Array Number sections z1 z2 input output').split(' '));
 
 /** A JavaScript identifier for the generated function; falls back to the filter type. */
 export function functionName(name: string, type: FilterType) {
@@ -398,7 +399,8 @@ export function stabilityProblem(sos: Section[]): string | null {
 /**
  * Self-contained JavaScript for this filter. Coefficients are printed in full
  * (String() round-trips a double exactly) and each sample goes through the same
- * Direct Form II steps as SosFilter, so it matches the live filter and the chart.
+ * Direct Form II steps and non-finite guards as SosFilter, so it matches the live
+ * filter and the chart.
  */
 export function generateJavaScript(spec: FilterSpec, rate: number, sos: Section[], name: string): string {
     const fn = functionName(name, spec.type);
@@ -421,6 +423,8 @@ ${rows.join('\n')}
   const z1 = new Float64Array(sections.length);
   const z2 = new Float64Array(sections.length);
   return function (input) {
+    // A NaN or infinite sample would poison the state for good: skip it.
+    if (!Number.isFinite(input)) return 0;
     let output = input;
     for (let i = 0; i < sections.length; i++) {
       const [b0, b1, b2, a1, a2] = sections[i];
@@ -428,6 +432,11 @@ ${rows.join('\n')}
       output = b0 * x + b1 * z1[i] + b2 * z2[i];
       z2[i] = z1[i];
       z1[i] = x;
+    }
+    if (!Number.isFinite(output)) { // overflowed: start again from rest
+      z1.fill(0);
+      z2.fill(0);
+      return input;
     }
     return output;
   };

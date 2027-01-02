@@ -134,6 +134,29 @@ test('generated filters keep their own state', () => {
     assert.notEqual(a(1), b(1));
 });
 
+test('generated code skips non-finite samples like the live filter', () => {
+    const spec: FilterSpec = { type: 'highpass', order: 2, freq: 1, width: 0 };
+    const sos = designSOS(spec, 250)!;
+    const generated = runGenerated(generateJavaScript(spec, 250, sos, ''), spec.type);
+    const live = new SosFilter(sos);
+    for (const x of [1, NaN, 1, 0, Infinity, -Infinity, 0.5, 2]) {
+        const y = generated(x);
+        assert.ok(Number.isFinite(y), `input ${x} gave ${y}`);
+        assert.equal(y, live.process(x), `input ${x}`);
+    }
+});
+
+test('names that shadow the globals the code uses still run', () => {
+    const spec: FilterSpec = { type: 'highpass', order: 2, freq: 1, width: 0 };
+    const sos = designSOS(spec, 250)!;
+    for (const name of ['Float64Array', 'Number']) {
+        const fn = functionName(name, spec.type);
+        assert.equal(fn, `_${name}`);
+        const filter = runGenerated(generateJavaScript(spec, 250, sos, name), fn);
+        assert.ok(Number.isFinite(filter(1)) && Number.isFinite(filter(NaN)));
+    }
+});
+
 test('unstable sections are refused', () => {
     assert.equal(stabilityProblem(designSOS({ type: 'lowpass', order: 20, freq: 30, width: 0 }, 500)!), null);
     assert.match(stabilityProblem([[1, 0, 0, 1, 0, 1.01]]) ?? '', /unstable/);
